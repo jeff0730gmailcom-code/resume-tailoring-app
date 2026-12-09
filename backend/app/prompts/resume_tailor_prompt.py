@@ -26,7 +26,7 @@ lever. The structured path uses a compact schema (summary + skills +
 per-job title/bullets) built from pre-parsed CV/JD data so a single
 gpt-4o-mini call stays under the <5s tailor target - see app/core/config.py.
 """
-from app.core.constants import EXPERIENCE_BULLET_COUNT
+from app.core.constants import EXPERIENCE_BULLET_COUNT, experience_bullet_count_for
 from app.models.schemas import JdAnalysis, MasterCvData, ResumeMatch
 from app.services.career_tenure import career_tenure_phrase
 from app.services.stack_alignment import prompt_stack_rules_block
@@ -91,7 +91,8 @@ running on or after the tool's release, and in the summary or skills only \
 when at least one job overlaps that release. The backend deletes violations.
 
 STACK CONSISTENCY: MOST bullets in every job must use the application's \
-MAIN STACK (and its ecosystem) — about 6 of 8. Up to 1-2 bullets per job \
+MAIN STACK (and its ecosystem) — most of them, leaving at most 2 for other \
+JD skills. Up to 1-2 bullets per job \
 may cover other skills named in the JD (React, Docker, Kafka, cloud, etc.). \
 Do not make an entire early role a different primary stack career (e.g. \
 all-PHP junior then .NET Tech Lead). Keep one primary stack story with \
@@ -100,7 +101,11 @@ seniority progression; sprinkle secondary JD skills lightly.
 
 
 def build_user_message(
-    cv_text: str, job_description: str, bullets_per_job: list[int] | None = None, main_stack: str = ""
+    cv_text: str,
+    job_description: str,
+    bullets_per_job: list[int] | None = None,
+    main_stack: str = "",
+    candidate_name: str = "",
 ) -> str:
     """Build the user-turn message combining the CV and target job description.
 
@@ -115,7 +120,7 @@ def build_user_message(
     the less-common code path.
     """
     del bullets_per_job  # every job always targets the same fixed count now
-    count = EXPERIENCE_BULLET_COUNT
+    count = experience_bullet_count_for(candidate_name)
     bullet_override = (
         f"\n\nBULLETS: EVERY job gets exactly {count} bullets, fully generated to target this "
         "JD (not limited to, or copied/trimmed from, the CV's own original bullets for that "
@@ -129,7 +134,7 @@ def build_user_message(
         f"MASTER CV:\n{cv_clip}\n\n"
         f"TARGET JOB DESCRIPTION:\n{jd_clip}"
         f"{bullet_override}\n\n"
-        f"{prompt_stack_rules_block(main_stack)}\n\n"
+        f"{prompt_stack_rules_block(main_stack, count)}\n\n"
         f"{prompt_era_rules_block()}\n\n"
         "Produce the tailored resume now. Summary: 3-4 professional prose "
         "sentences (no 'Matched skills' / 'Transferable' labels). Years of "
@@ -191,7 +196,8 @@ its release. Summary and skills may name it only when at least one job \
 overlaps that release. The backend deletes any earlier mention.
 
 STACK CONSISTENCY: MOST bullets in every job must use the MAIN STACK from \
-the user message (and its ecosystem) — about 6 of 8. Up to 1-2 bullets per \
+the user message (and its ecosystem) — most of them, leaving at most 2 for \
+other JD skills. Up to 1-2 bullets per \
 job may emphasize other JD-mentioned skills. Do not invent a different \
 primary stack career (e.g. all-PHP junior then .NET tech lead).
 """
@@ -275,12 +281,13 @@ def build_structured_user_message(
     prompt had.
     """
     del resume_match, bullets_per_job
+    count = experience_bullet_count_for(master_cv.contact.name)
 
     jobs_desc = []
     for i, entry in enumerate(master_cv.experience):
         jobs_desc.append(
             f'Job #{i + 1}: title "{entry.title}" at "{entry.company}" ({entry.dates}) - write '
-            f"exactly {EXPERIENCE_BULLET_COUNT} bullets, fully generated to best match the target "
+            f"exactly {count} bullets, fully generated to best match the target "
             "JD below (not this job's own real duties); keep them plausible for this title/era "
             "and distinct from every other job's bullets. Obey TECH ERA and MAIN STACK for these dates."
         )
@@ -326,7 +333,7 @@ def build_structured_user_message(
     return (
         f"{mode_note}"
         f"{tenure_line}"
-        f"{prompt_stack_rules_block(main_stack)}\n\n"
+        f"{prompt_stack_rules_block(main_stack, count)}\n\n"
         f"{prompt_era_rules_block()}\n\n"
         f"CANDIDATE JOBS (titles/companies/dates are fixed context - write bullets only):\n{jobs_block}\n\n"
         f"{jd_block}\n"
@@ -382,7 +389,11 @@ def build_dynamic_refinement_message(
     )
 
 
-def build_refinement_message(missing_keywords: list[str], weak_bullets: list[str] | None = None) -> str:
+def build_refinement_message(
+    missing_keywords: list[str],
+    weak_bullets: list[str] | None = None,
+    bullet_count: int = EXPERIENCE_BULLET_COUNT,
+) -> str:
     """Build a follow-up user-turn message asking the model to close ATS
     keyword gaps (and/or add missing metrics - see weak_bullets) in the
     resume it just produced, given the previous turn's resume JSON is
@@ -398,6 +409,6 @@ def build_refinement_message(missing_keywords: list[str], weak_bullets: list[str
     return (
         f"{keyword_block}"
         f"{_weak_bullets_block(weak_bullets)}"
-        "\nRevise now applying the above. Keep every other system-prompt rule (exactly 8 bullets per company, "
+        f"\nRevise now applying the above. Keep every other system-prompt rule (exactly {bullet_count} bullets per company, "
         "unchanged company names/dates, unchanged years-of-experience in the summary). Output the complete revised resume."
     )

@@ -34,7 +34,7 @@ wherever the underlying work supports a reasonable figure.
 import re
 
 from app.core.constants import (
-    EXPERIENCE_BULLET_COUNT,
+    experience_bullet_count_for,
     SEAN_CONTACT_EMAIL,
     SEAN_CONTACT_PHONE,
     is_sean_candidate,
@@ -196,7 +196,7 @@ def validate_and_fix_resume(
             issues.append("Master CV appears to mention certifications, but none were preserved in the tailored output - please verify")
 
     for i, entry in enumerate(tailored.experience):
-        expected = EXPERIENCE_BULLET_COUNT
+        expected = experience_bullet_count_for(master_cv.contact.name)
 
         deduped: list[str] = []
         seen: set[str] = set()

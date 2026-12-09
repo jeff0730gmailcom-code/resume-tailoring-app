@@ -321,7 +321,7 @@ class DynamicExperienceContent(BaseModel):
     title: str = Field(description="Suggested job title (terminology only) - the backend always uses the master CV's own original title instead")
     bullets: list[str] = Field(
         description=(
-            "Exactly EXPERIENCE_BULLET_COUNT achievement-oriented bullets, generated to best fit the "
+            "Exactly the bullet count named in the user message. Achievement-oriented bullets, generated to best fit the "
             "job description - not limited to this job's real original duties."
         )
     )

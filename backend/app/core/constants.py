@@ -31,10 +31,12 @@ See:
 FIXED_LANGUAGES_SECTION: list[str] = ["English — C1"]
 
 EXPERIENCE_BULLET_COUNT: int = 8
+# Sean's tailored resumes use a longer experience section than other candidates.
+SEAN_EXPERIENCE_BULLET_COUNT: int = 10
 
 
 SEAN_CONTACT_EMAIL = "seanjohnston896@gmail.com"
-SEAN_CONTACT_PHONE = "+17723617147"
+SEAN_CONTACT_PHONE = "+1 (415) 942-2951"
 
 
 def candidate_first_name(name: str) -> str:
@@ -48,6 +50,13 @@ def candidate_first_name(name: str) -> str:
 def is_sean_candidate(name: str) -> bool:
     """True only for a CV whose first name is Sean."""
     return candidate_first_name(name) == "sean"
+
+
+def experience_bullet_count_for(name: str) -> int:
+    """Bullets required on every job. Sean's profile uses 10; everyone else uses 8."""
+    if is_sean_candidate(name):
+        return SEAN_EXPERIENCE_BULLET_COUNT
+    return EXPERIENCE_BULLET_COUNT
 
 
 def spoken_languages_for_candidate(name: str) -> list[str]:

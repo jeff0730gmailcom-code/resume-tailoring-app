@@ -208,14 +208,15 @@ def sanitize_title_for_stack(title: str, primary: StackFamily) -> str:
     return updated or title
 
 
-def prompt_stack_rules_block(main_stack: str) -> str:
+def prompt_stack_rules_block(main_stack: str, bullet_count: int = 8) -> str:
     family = resolve_stack_family(main_stack)
     stack_label = (main_stack or "").strip() or "the JD primary stack"
     family_note = f" (family: {family.key})" if family else ""
+    main_bullets = max(1, bullet_count - 2)
     return (
         f"MAIN STACK (SOFT-HARD RULE): {stack_label}{family_note}. "
         f"MOST bullets in EVERY job must use this stack and its ecosystem "
-        f"(about 6 of 8). Up to 1-2 bullets per job may focus on other skills "
+        f"(about {main_bullets} of {bullet_count}). Up to 1-2 bullets per job may focus on other skills "
         f"explicitly mentioned in the JD (e.g. React, Docker, Kafka, cloud) — "
         f"not a different primary career track. Do NOT turn an early role into "
         f"a different-language job (e.g. all-PHP junior then .NET Tech Lead). "

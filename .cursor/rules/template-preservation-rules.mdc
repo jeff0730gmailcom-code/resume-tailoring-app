@@ -46,7 +46,8 @@ explicit request.
 # The fixed bullet count exception
 
 Every experience entry must end up with exactly `EXPERIENCE_BULLET_COUNT`
-(see `app/core/constants.py`) bullets, fully regenerated to target the JD —
+(see `app/core/constants.py`) bullets, or 10 when the candidate is Sean,
+fully regenerated to target the JD —
 **not** matched to the master CV's own original per-job bullet count. Every
 template's experience section must render however many bullets
 `ExperienceEntry.bullets` actually contains (a plain `{% for %}` loop) —

@@ -35,9 +35,9 @@ from openai import APIConnectionError, APITimeoutError, AsyncOpenAI
 
 from app.core.config import settings
 from app.core.constants import (
-    EXPERIENCE_BULLET_COUNT,
     SEAN_CONTACT_EMAIL,
     SEAN_CONTACT_PHONE,
+    experience_bullet_count_for,
     is_sean_candidate,
     spoken_languages_for_candidate,
 )
@@ -252,6 +252,26 @@ def _generic_jd_bullets(jd_analysis: JdAnalysis, count: int) -> list[str]:
     return bullets
 
 
+def _fit_bullets(
+    bullets: list[str],
+    count: int,
+    jd_analysis: JdAnalysis,
+    extra_pool: list[str],
+) -> list[str]:
+    """Pad or trim one job to ``count`` bullets. Shortfalls come from other
+    jobs' JD-driven bullets, then deterministic JD filler."""
+    unique = list(dict.fromkeys(bullet for bullet in bullets if bullet and bullet.strip()))
+    if len(unique) < count:
+        for bullet in extra_pool:
+            if bullet and bullet not in unique:
+                unique.append(bullet)
+            if len(unique) >= count:
+                break
+    if len(unique) < count:
+        unique = unique + _generic_jd_bullets(jd_analysis, count - len(unique))
+    return unique[:count]
+
+
 def _assemble_full_resume(
     master_cv: MasterCvData,
     dynamic: TailoredDynamicContent,
@@ -266,33 +286,29 @@ def _assemble_full_resume(
     empty parsed title stays empty rather than substituting a JD-aligned
     invention.
 
-    Every job's bullets are padded/trimmed to exactly
-    EXPERIENCE_BULLET_COUNT - every selectable template has exactly this
-    many fixed bullet slots per job (see app/services/template_renderer.py).
+    Every job's bullets are padded/trimmed to the candidate's bullet count
+    (8, or 10 for Sean). Templates loop over whatever they are given.
     Bullets are fully JD-driven now (not restricted to that job's real
     duties), so any shortfall is padded from other jobs' JD-driven bullets
     first, then deterministic JD-derived filler - never from the
     candidate's real original bullets."""
+    bullet_count = experience_bullet_count_for(master_cv.contact.name)
     experience: list[ExperienceEntry] = []
     for i, cv_entry in enumerate(master_cv.experience):
         if i < len(dynamic.experience):
             dyn_entry = dynamic.experience[i]
             title = cv_entry.title
-            bullets = list(dict.fromkeys(dyn_entry.bullets or []))
+            bullets = list(dyn_entry.bullets or [])
         else:
             title = cv_entry.title
             bullets = []
 
-        if len(bullets) < EXPERIENCE_BULLET_COUNT:
-            pool: list[str] = []
-            for j, other in enumerate(dynamic.experience):
-                if j == i:
-                    continue
-                pool.extend(b for b in other.bullets if b not in bullets and b not in pool)
-            bullets = bullets + pool[: EXPERIENCE_BULLET_COUNT - len(bullets)]
-        if len(bullets) < EXPERIENCE_BULLET_COUNT:
-            bullets = bullets + _generic_jd_bullets(jd_analysis, EXPERIENCE_BULLET_COUNT - len(bullets))
-        bullets = bullets[:EXPERIENCE_BULLET_COUNT]
+        pool: list[str] = []
+        for j, other in enumerate(dynamic.experience):
+            if j == i:
+                continue
+            pool.extend(other.bullets or [])
+        bullets = _fit_bullets(bullets, bullet_count, jd_analysis, pool)
 
         clipped_title = clip_job_title(title) or " ".join((title or "").split())
         company = clip_job_company(cv_entry.company, clipped_title) or " ".join(
@@ -421,7 +437,11 @@ async def tailor_resume(
         else:
             system_prompt = RESUME_TAILOR_SYSTEM_PROMPT
             user_message = build_user_message(
-                master_cv.raw_text, job_description, bullets_per_job, main_stack=main_stack
+                master_cv.raw_text,
+                job_description,
+                bullets_per_job,
+                main_stack=main_stack,
+                candidate_name=master_cv.contact.name,
             )
 
     response_format = TailoredDynamicContent if structured else TailoredResumeContent
@@ -437,6 +457,10 @@ async def tailor_resume(
         # just normalize casing/dedupe, never overwrite its content.
         full = result
         full.skills = normalize_ai_skills(full.skills, master_cv)
+        bullet_count = experience_bullet_count_for(master_cv.contact.name)
+        pooled = [bullet for entry in full.experience for bullet in (entry.bullets or [])]
+        for entry in full.experience:
+            entry.bullets = _fit_bullets(list(entry.bullets or []), bullet_count, jd_analysis, pooled)
         return full
 
     with own_perf.stage("OpenAI"):
@@ -469,7 +493,11 @@ async def tailor_resume(
         refinement_message = (
             build_dynamic_refinement_message(ats_match.missing_keywords, mode=mode, weak_bullets=best_weak_bullets)
             if structured
-            else build_refinement_message(ats_match.missing_keywords, weak_bullets=best_weak_bullets)
+            else build_refinement_message(
+                ats_match.missing_keywords,
+                weak_bullets=best_weak_bullets,
+                bullet_count=experience_bullet_count_for(master_cv.contact.name),
+            )
         )
         messages.append({"role": "assistant", "content": result.model_dump_json()})
         messages.append({"role": "user", "content": refinement_message})

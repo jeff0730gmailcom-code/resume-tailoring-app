@@ -27,7 +27,8 @@ used as a fallback when the master CV's own title couldn't be parsed at all.
 # Experience Bullets (JD-driven, not CV-restricted)
 
 Every company entry must have exactly `EXPERIENCE_BULLET_COUNT` (8, see
-`app/core/constants.py`) bullets. Bullets are generated to best match the
+`app/core/constants.py`) bullets. Sean's profile is the exception: every
+job gets `SEAN_EXPERIENCE_BULLET_COUNT` (10). Bullets are generated to best match the
 target job description's required/preferred skills and responsibilities —
 **not** limited to, or lightly reworded from, that specific job's own
 original CV bullets/duties. Vary bullets across jobs (no repeats); keep them
@@ -40,7 +41,7 @@ infrastructure, lifecycle management, platform governance). Enforced in
 prompts and by `app/services/tech_timeline.py` +
 `resume_validator.validate_and_fix_resume`. **STACK CONSISTENCY:**
 MOST bullets in every job must use the application's `main_stack` family
-(e.g. .NET) — about 6 of 8. Up to 1–2 bullets per job may cover other skills
+(e.g. .NET) — about 6 of 8, or 8 of 10 for Sean. Up to 1–2 bullets per job may cover other skills
 named in the JD (React, Docker, Kafka, cloud, etc.). Do not make an entire
 early role a different primary stack career (no all-PHP junior then .NET Tech
 Lead). Enforced via prompts (`main_stack` is sent to the AI) and
@@ -88,6 +89,6 @@ ideally using the JD's own wording, since ATS scanners match literal text.
 
 Every generated resume must: preserve company names, employment dates,
 education, and certifications from the master CV; use the master CV's job
-titles; have exactly 8 JD-driven bullets per company; contain measurable
+titles; have exactly 8 JD-driven bullets per company (10 for Sean); contain measurable
 achievements; and maximize ATS compatibility via a JD-driven Skills section
 and summary.
