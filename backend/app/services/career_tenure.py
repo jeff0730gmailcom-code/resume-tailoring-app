@@ -1,10 +1,7 @@
-"""Career tenure from master-CV employment dates.
+"""Career dates from master-CV employment periods.
 
-Years of experience in the tailored Professional Summary must come from
-the earliest job start date through the latest job end date — never from
-an AI guess like '8+ years'. Present/current roles use today's date.
-Future-dated end months are capped at today so unworked time is not counted.
-Overlapping jobs are not double-counted: this is a calendar span, not a sum.
+Job dates are still parsed for tech-era checks. The professional summary
+does not state a year count, a career span, or employment dates.
 """
 from __future__ import annotations
 
@@ -26,14 +23,6 @@ _MONTH_NUM = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
-# Invented "8+ years" / "over 10 yrs" spans — replace the count only, keep
-# any following "of experience" prose intact.
-_YEARS_SPAN_RE = re.compile(
-    r"(?i)(?:(?:over|more than|nearly|about|around|approximately)\s+)?"
-    r"\d+\+?\s*(?:years?|yrs)"
-)
-
-
 def _month_start_today() -> date:
     today = date.today()
     return date(today.year, today.month, 1)
@@ -129,34 +118,35 @@ def career_tenure_phrase(experience: Any) -> str | None:
     return f"{years} years"
 
 
+# Time phrases that must not appear in the professional summary. Impact
+# figures ("45%", "10,000+") are not dates and are left alone.
+_SUMMARY_TIME_RE = re.compile(
+    r"(?i)(?:"
+    r"\s*[—–-]\s*career\s+span(?:ning)?\s+\d{1,2}/\d{4}\s+(?:through|to|[-–—])\s*(?:\d{1,2}/\d{4}|present|current)"
+    r"|(?:,\s*)?(?:a\s+)?career\s+span(?:ning)?\s+\d{1,2}/\d{4}\s+(?:through|to|[-–—])\s*(?:\d{1,2}/\d{4}|present|current)"
+    r"|\bwith\s+(?:(?:over|more than|nearly|about|around|approximately)\s+)?\d+\+?\s*(?:years?|yrs)(?:\s+of\s+experience)?"
+    r"|\b(?:over|more than|nearly|about|around|approximately)\s+\d+\+?\s*(?:years?|yrs)(?:\s+of\s+experience)?"
+    r"|\b\d+\+?\s*(?:years?|yrs)\s+of\s+experience\b"
+    r"|\b(?:since|from)\s+(?:[A-Za-z]+\.?\s+)?(?:19|20)\d{2}\b"
+    r"|\b\d{1,2}/\d{4}\s*(?:through|to|[-–—])\s*(?:\d{1,2}/\d{4}|present|current)\b"
+    r")"
+)
+
+
+def strip_time_from_summary(summary: str) -> str:
+    """Drop year counts, career spans, and employment dates from a summary."""
+    text = _SUMMARY_TIME_RE.sub(" ", summary or "")
+    text = re.sub(r"\s+,", ",", text)
+    text = re.sub(r"(?:,\s*){2,}", ", ", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    text = re.sub(r"\s+([.;])", r"\1", text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
+    text = re.sub(r"\s+[—–-]\s*(?=[.;]|$)", "", text)
+    return text.strip(" ,")
+
+
 def apply_career_years_to_summary(summary: str, experience: Any) -> str:
-    """Replace an invented year count with the CV-derived career span."""
-    phrase = career_tenure_phrase(experience)
-    if not phrase:
-        return summary or ""
-    text = (summary or "").strip()
-    if not text:
-        return text
-    if _YEARS_SPAN_RE.search(text):
-        return _YEARS_SPAN_RE.sub(phrase, text, count=1)
-    first, sep, rest = text.partition(". ")
-    if re.search(r"(?i)\bwith\b", first):
-        patched = re.sub(
-            r"(?i)\bwith\b",
-            f"with {phrase} of experience,",
-            first,
-            count=1,
-        )
-        return f"{patched}. {rest}".strip() if rest else patched
-    injection = f"with {phrase} of experience"
-    if re.search(r"(?i)\b(?:engineer|developer|lead|manager|architect|analyst)\b", first):
-        first = re.sub(
-            r"(?i)(\b(?:engineer|developer|lead|manager|architect|analyst)\b)",
-            rf"\1 {injection}",
-            first,
-            count=1,
-        )
-        return f"{first}. {rest}".strip() if rest else first
-    if sep:
-        return f"{first.rstrip('.')} {injection}. {rest}".strip()
-    return f"{text.rstrip('.')} {injection}."
+    """Remove time from the summary. Experience dates stay on the jobs."""
+    del experience
+    return strip_time_from_summary(summary)

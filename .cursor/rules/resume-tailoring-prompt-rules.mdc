@@ -61,12 +61,10 @@ reflect that job's real duties.
 
 # Professional Summary & Skills (JD-driven, not CV-restricted)
 
-Summary: target the JD, state years of experience as the calendar span
-from the master CV's earliest job start date through its latest job end
-date (`app/services/career_tenure.py` — present/current = today; never an
-invented figure such as "8+ years"), strongest required and
-preferred technologies, and a measurable impact — fresh prose, never a
-keyword dump.
+Summary: target the JD, the strongest required and preferred technologies,
+and a measurable impact — fresh prose, never a keyword dump. Do not mention
+time: no year count, no career span, and no employment dates. The validator
+strips those if the model writes them (`strip_time_from_summary`).
 
 Skills: the AI builds the full Skills section itself (`TailoredDynamicContent.skills`
 in the structured path), covering every JD required + preferred skill plus

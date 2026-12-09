@@ -281,6 +281,41 @@ Software Engineer
     assert "belgrade" in blob
 
 
+def test_sidebar_pdf_keeps_employers_out_of_the_skill_column(tmp_path: Path):
+    import fitz
+
+    from app.services.cv_parser import extract_text_from_cv
+    from app.services.cv_structurer import structure_cv
+
+    pdf = tmp_path / "sidebar.pdf"
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    page.draw_rect(fitz.Rect(417, 0, 595, 842), color=(0.12, 0.23, 0.37), fill=(0.12, 0.23, 0.37))
+    page.insert_text((28, 80), "PROFESSIONAL EXPERIENCE", fontsize=12)
+    page.insert_text((28, 110), "Tech Lead & Senior Software Engineer", fontsize=11)
+    page.insert_text((300, 110), "09/2023 - Present", fontsize=11)
+    page.insert_text((28, 128), "Netguru", fontsize=11)
+    page.insert_text((28, 156), "Led the architecture of SaaS platforms for enterprise clients.", fontsize=10)
+    page.insert_text((28, 200), "Senior Software Engineer", fontsize=11)
+    page.insert_text((300, 200), "07/2020 - 08/2023", fontsize=11)
+    page.insert_text((28, 218), "Capgemini", fontsize=11)
+    page.insert_text((28, 246), "Built backend services and APIs for business workflows.", fontsize=10)
+    page.insert_text((430, 110), "Engineering: SaaS", fontsize=10, color=(1, 1, 1))
+    page.insert_text((430, 128), "Code, TDD, Agile", fontsize=10, color=(1, 1, 1))
+    document.save(pdf)
+    document.close()
+
+    text = extract_text_from_cv(pdf)
+    assert "CleanTech" not in text
+    assert "Engineer Engineering" not in text
+    master = structure_cv(pdf, text)
+    assert master.is_structured
+    assert [(job.company, job.title) for job in master.experience] == [
+        ("Netguru", "Tech Lead & Senior Software Engineer"),
+        ("Capgemini", "Senior Software Engineer"),
+    ]
+
+
 def test_structure_text_rejects_jobs_without_company():
     cv_text = """
 Jane Doe

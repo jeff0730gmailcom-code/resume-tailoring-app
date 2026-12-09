@@ -5,13 +5,12 @@ the tailoring rules that must never be violated: company names and
 employment dates unchanged from the source CV, the Certifications section
 preserved verbatim, the Languages section forced to its fixed value (see
 app/core/constants.py - never sourced from the CV or the AI), no duplicated
-bullets, the expected bullet count per job, and the Professional Summary's
-years of experience matching the CV date span (earliest job start through
-latest job end).
+bullets, the expected bullet count per job, and a Professional Summary
+with no year count, career span, or employment dates.
 
 Auto-correction *restores an original CV value* (company/dates/
 certifications), *forces the one fixed non-CV value* (languages),
-*replaces an invented summary year-count with the CV-derived career span*
+*strips time from the summary*
 (see app/services/career_tenure.py), or *removes exact duplicate text* —
 it never invents employers, dates, or certifications.
 
@@ -48,7 +47,7 @@ from app.models.schemas import (
     TailoredResumeContent,
     ValidationReport,
 )
-from app.services.career_tenure import apply_career_years_to_summary, career_tenure_phrase
+from app.services.career_tenure import strip_time_from_summary
 from app.services.jd_analyzer import (
     _AI_ML_TOOLS,
     _CLOUD_PLATFORMS,
@@ -85,27 +84,17 @@ _FRONTEND_FRAMEWORKS = {
 }
 
 
-def _experience_for_tenure(tailored: TailoredResumeContent, master_cv: MasterCvData):
-    """Prefer master-CV dates; fall back to tailored jobs on the unstructured path."""
-    return master_cv.experience or tailored.experience
-
-
 def _apply_career_tenure(
     tailored: TailoredResumeContent,
     master_cv: MasterCvData,
     issues: list[str],
 ) -> None:
-    """Overwrite an invented summary year-count with the CV date span."""
-    experience = _experience_for_tenure(tailored, master_cv)
-    updated = apply_career_years_to_summary(tailored.summary, experience)
+    """The summary states no year count, career span, or employment dates."""
+    del master_cv
+    updated = strip_time_from_summary(tailored.summary or "")
     if updated == (tailored.summary or ""):
         return
-    phrase = career_tenure_phrase(experience)
-    if phrase:
-        issues.append(
-            f"Summary: years of experience set to {phrase} "
-            "(earliest job start through latest job end)"
-        )
+    issues.append("Summary: removed years and dates")
     tailored.summary = updated
 
 

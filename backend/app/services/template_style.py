@@ -1200,8 +1200,10 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
         # is a normal float, so Skills and Education are printed once. A
         # repeating table header keeps later pages inset without a page margin,
         # which would clip the bar.
+        # The plate stops a hair inside the sheet, which leaves a white line
+        # down the outer edge. Run it past that edge; the page clips the extra.
         side_rule = (
-            f".side-plate {{ position: fixed; top: -8pt; {edge}: 0; width: {side_width}; height: 858pt; "
+            f".side-plate {{ position: fixed; top: -8pt; {edge}: -8pt; width: calc({side_width} + 8pt); height: 858pt; "
             f"background: {style.sidebar_color}; z-index: 0; }} "
             f"aside {{ float: {edge}; width: {side_width}; position: relative; z-index: 1; "
             f"background: {style.sidebar_color}; color: {style.sidebar_text_color}; "

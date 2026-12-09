@@ -79,11 +79,83 @@ def _extract_pdf_visual_order(file_path: Path) -> str:
     except Exception:  # noqa: BLE001 - caller falls back to pypdf
         return ""
     try:
-        return "\n".join((page.get_text("text", sort=True) or "") for page in document)
+        main_parts: list[str] = []
+        side_parts: list[str] = []
+        for page in document:
+            sidebar = _sidebar_cut(page)
+            if sidebar is None:
+                main_parts.append(page.get_text("text", sort=True) or "")
+                continue
+            main_words, side_words = _split_column_words(page, sidebar)
+            main_parts.append(_words_to_lines(main_words))
+            side_text = _words_to_lines(side_words)
+            if side_text:
+                side_parts.append(side_text)
+        # The sidebar is a second column (skills, education). Reading it on
+        # the same line as a job glues "Engineering: SaaS" onto the employer.
+        # Finish the main column first, then append the sidebar.
+        return "\n".join(part for part in main_parts + side_parts if part.strip())
     except Exception:  # noqa: BLE001
         return ""
     finally:
         document.close()
+
+
+def _sidebar_cut(page) -> tuple[str, float] | None:
+    """Return (side, x cut) for a full-height colored bar, or None."""
+    width = float(page.rect.width)
+    height = float(page.rect.height)
+    for drawing in page.get_drawings():
+        rect = drawing.get("rect")
+        fill = drawing.get("fill")
+        if rect is None or fill is None or len(fill) < 3:
+            continue
+        if rect.height < height * 0.65 or not (width * 0.16 <= rect.width <= width * 0.46):
+            continue
+        red, green, blue = fill[:3]
+        if 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.8:
+            continue
+        if rect.x0 < width * 0.2:
+            return "left", float(rect.x1)
+        return "right", float(rect.x0)
+    return None
+
+
+def _split_column_words(page, sidebar: tuple[str, float]) -> tuple[list, list]:
+    side, cut = sidebar
+    main_words: list = []
+    side_words: list = []
+    for word in page.get_text("words") or []:
+        x0, _y0, x1 = word[0], word[1], word[2]
+        in_side = x1 <= cut + 4 if side == "left" else x0 >= cut - 4
+        (side_words if in_side else main_words).append(word)
+    return main_words, side_words
+
+
+def _words_to_lines(words: list) -> str:
+    """Join words that share a baseline. Columns are already separated."""
+    if not words:
+        return ""
+    ordered = sorted(words, key=lambda word: (round(word[1], 0), word[0]))
+    lines: list[list] = []
+    current: list = []
+    current_y: float | None = None
+    for word in ordered:
+        if current_y is None or abs(word[1] - current_y) <= 3:
+            current.append(word)
+            if current_y is None:
+                current_y = word[1]
+        else:
+            lines.append(current)
+            current = [word]
+            current_y = word[1]
+    if current:
+        lines.append(current)
+    text_lines: list[str] = []
+    for group in lines:
+        group.sort(key=lambda word: word[0])
+        text_lines.append(" ".join(word[4] for word in group if word[4].strip()))
+    return "\n".join(line for line in text_lines if line.strip())
 
 
 def _extract_from_docx(file_path: Path, document: DocumentObject | None = None) -> str:
