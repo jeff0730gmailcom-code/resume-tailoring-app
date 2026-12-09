@@ -1158,6 +1158,10 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
         full_width = ""
         if bleed_left != "0":
             full_width = f"width: calc(100% + {bleed_left} + {bleed_right}); "
+        # Chromium leaves a thin white strip above a band that starts at y=0.
+        # Extend the band past the top of the sheet; the page clips the extra,
+        # and the name/title/contact shift by the same amount so they stay put.
+        top_overlap = 8.0 if not style.sidebar_color else 0.0
         if measured:
             right_rule = ""
             if style.contact_right_x > 0:
@@ -1171,20 +1175,20 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
             headline_rule = ""
             if style.headline_top > 0:
                 headline_rule = (
-                    f"header.bar .headline {{ position: absolute; top: {style.headline_top:.1f}pt; "
+                    f"header.bar .headline {{ position: absolute; top: {style.headline_top + top_overlap:.1f}pt; "
                     f"left: {left_margin}; right: {right_margin}; margin: 0; line-height: 1; }}"
                 )
             contact_rule = ""
             if style.contact_top > 0:
                 contact_rule = (
-                    f"header.bar .contact {{ position: absolute; top: {style.contact_top:.1f}pt; "
+                    f"header.bar .contact {{ position: absolute; top: {style.contact_top + top_overlap:.1f}pt; "
                     f"left: {left_margin}; right: 20pt; margin: 0; display: block; }}"
                 )
             bar_rule = (
                 f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
-                f"position: relative; height: {style.header_bar_height:.1f}pt; overflow: hidden; {full_width}"
-                f"margin: 0 -{bleed_right} {style.after_header:.1f}pt -{bleed_left}; padding: 0; }} "
-                f"header.bar h1 {{ position: absolute; top: {style.name_top:.1f}pt; left: {left_margin}; "
+                f"position: relative; height: {style.header_bar_height + top_overlap:.1f}pt; overflow: hidden; {full_width}"
+                f"margin: -{top_overlap:.0f}pt -{bleed_right} {style.after_header:.1f}pt -{bleed_left}; padding: 0; }} "
+                f"header.bar h1 {{ position: absolute; top: {style.name_top + top_overlap:.1f}pt; left: {left_margin}; "
                 f"right: {right_margin}; margin: 0; line-height: 1; }} "
                 f"{headline_rule} {contact_rule} "
                 f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }} "
@@ -1198,7 +1202,10 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
                 f"margin: 0 {horizontal} {style.after_header:.1f}pt {left_edge}; padding: 22pt {left_margin} 16pt; }} "
                 f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }}"
             )
-    first_margin = "0" if style.header_bar_color else "28pt"
+    if style.header_bar_color:
+        first_page = "@page :first { margin: 0; }"
+    else:
+        first_page = "@page :first { margin-top: 28pt; }"
     text_inset = ""
     if style.header_bar_color and not style.sidebar_color:
         text_inset = f"main {{ padding-left: {left_margin}; padding-right: {right_margin}; }}"
@@ -1216,7 +1223,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
 <style>
   {font_css}
   @page {{ size: A4; margin: {page_margin}; }}
-  @page :first {{ margin-top: {first_margin}; }}
+  {first_page}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; padding: 0; font-family: {style.font_family}; color: {style.body_color}; font-size: {style.body_size}pt; line-height: {line_height}; }}
   h1 {{ margin: 0; font-size: {style.name_size}pt; font-weight: 700; line-height: 1.05; text-align: {style.name_align}; }}
