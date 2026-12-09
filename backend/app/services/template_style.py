@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 _DEGREE_RE = re.compile(r"\b(bachelor|master|degree|ph\.?d|b\.?sc|m\.?sc|diploma)\b", re.IGNORECASE)
 _SCHOOL_RE = re.compile(r"\b(university|college|faculty|institute|school)\b", re.IGNORECASE)
+# A phone glued onto the front of a city line ("+1 (415) Tavares, Florida").
+_LEADING_PHONE_RE = re.compile(r"^\+?\d[\d\s().-]{5,}\s+")
 
 
 @dataclass
@@ -546,6 +548,58 @@ def _esc(value: str | None) -> str:
     return html.escape(value or "", quote=True)
 
 
+def _display_name(name: str, headline: str) -> str:
+    """Keep the header name on one line. A title glued onto the name belongs on the subtitle."""
+    cleaned = (name or "").strip()
+    title = (headline or "").strip()
+    if title and cleaned.lower().endswith(title.lower()) and len(cleaned) > len(title):
+        cleaned = cleaned[: -len(title)].strip(" ,-|/")
+    return cleaned or (name or "").strip()
+
+
+def _display_location(location: str | None) -> str:
+    text = (location or "").strip()
+    trimmed = _LEADING_PHONE_RE.sub("", text).strip(" ,")
+    return trimmed or text
+
+
+def _skill_terms(resume: TailoredResumeContent) -> list[str]:
+    values: list[str] = []
+    for group in (
+        resume.skills.languages,
+        resume.skills.backend,
+        resume.skills.frontend,
+        resume.skills.cloud,
+        resume.skills.devops,
+        resume.skills.databases,
+        resume.skills.ai,
+        resume.skills.tools,
+    ):
+        values.extend(item.strip() for item in group if item and item.strip())
+    unique = sorted(set(values), key=len, reverse=True)
+    return [term for term in unique if len(term) >= 2]
+
+
+def _with_bold_terms(text: str, terms: list[str]) -> str:
+    """Bold skill names inside prose, the way the sample bolds stack keywords."""
+    if not text:
+        return ""
+    if not terms:
+        return _esc(text)
+    pattern = re.compile(
+        "|".join(rf"(?<![\w.+#]){re.escape(term)}(?![\w.+#])" for term in terms),
+        re.IGNORECASE,
+    )
+    pieces: list[str] = []
+    last = 0
+    for match in pattern.finditer(text):
+        pieces.append(_esc(text[last : match.start()]))
+        pieces.append(f"<strong>{_esc(match.group(0))}</strong>")
+        last = match.end()
+    pieces.append(_esc(text[last:]))
+    return "".join(pieces)
+
+
 def _heading_text(style: TemplateStyle, kind: str, fallback: str) -> str:
     label = style.heading_labels.get(kind) or fallback
     if style.heading_uppercase:
@@ -554,52 +608,78 @@ def _heading_text(style: TemplateStyle, kind: str, fallback: str) -> str:
 
 
 def _icon(kind: str) -> str:
+    # Filled glyphs, matching the solid section icons on the sample.
     paths = {
-        "summary": "M6 2h9l5 5v15a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm8 1.5V8h4.5",
-        "skills": "M12 2l2.2 6.6H21l-5.4 4.1 2.1 6.6L12 15.8 6.3 19.3l2.1-6.6L3 8.6h6.8z",
-        "experience": "M4 7h16v13H4zM8 7V5h8v2",
-        "education": "M3 10l9-5 9 5-9 5-9-5zm2.5 3.2V17L12 20l6.5-3v-3.8",
+        "summary": "M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm8 1.2V8h4.8",
+        "skills": "M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2zM9 19h6v2H9z",
+        "experience": "M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2h5a1 1 0 0 1 1 1v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a1 1 0 0 1 1-1h5zm2 0h2V4h-2v2z",
+        "education": "M12 3 2 9l10 6 8-4.8V17h2V9L12 3zm-6 9.2V16c0 1.5 2.7 3 6 3s6-1.5 6-3v-3.8l-6 3.6-6-3.6z",
     }
     path = paths.get(kind, paths["summary"])
     return (
         f'<svg class="sec-icon" viewBox="0 0 24 24" aria-hidden="true">'
-        f'<path d="{path}" fill="none" stroke="currentColor" stroke-width="1.7" '
+        f'<path d="{path}" fill="currentColor"/></svg>'
+    )
+
+
+def _contact_icon(name: str) -> str:
+    glyphs = {
+        "mail": "M3 5h18v14H3V5zm0 2 9 6 9-6",
+        "phone": "M8 3h3l1.2 4.2-2.1 1.2a12 12 0 0 0 5.5 5.5l1.2-2.1L21 13v3a2 2 0 0 1-2.2 2A16 16 0 0 1 6 6.2 2 2 0 0 1 8 3z",
+        "pin": "M12 22s7-7.2 7-12a7 7 0 1 0-14 0c0 4.8 7 12 7 12zm0-9a3 3 0 1 1 0-6 3 3 0 0 1 0 6z",
+        "link": "M10.5 13.5a4.5 4.5 0 0 0 6.4.4l1.8-1.8a4.5 4.5 0 0 0-6.4-6.4L11 7",
+    }
+    return (
+        f'<svg class="c-icon" viewBox="0 0 24 24" aria-hidden="true">'
+        f'<path d="{glyphs[name]}" fill="none" stroke="currentColor" stroke-width="1.7" '
         f'stroke-linejoin="round" stroke-linecap="round"/></svg>'
     )
 
 
 def _contact_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     contact = resume.contact
-    bits: list[tuple[str, str]] = []
-    if contact.email:
-        bits.append(("mail", contact.email))
-    if contact.phone:
-        bits.append(("phone", contact.phone))
-    if contact.location:
-        bits.append(("pin", contact.location))
-    if contact.linkedin:
-        bits.append(("link", contact.linkedin))
-    if not bits:
+    email = (contact.email or "").strip()
+    phone = (contact.phone or "").strip()
+    location = _display_location(contact.location)
+    linkedin = (contact.linkedin or "").strip()
+    if not any((email, phone, location, linkedin)):
         return ""
 
-    def icon(name: str) -> str:
-        glyphs = {
-            "mail": "M3 6h18v12H3zM3 7l9 7 9-7",
-            "phone": "M8 3h3l1 5-2 1a12 12 0 0 0 5 5l1-2 5 1v3a2 2 0 0 1-2 2A16 16 0 0 1 6 5a2 2 0 0 1 2-2z",
-            "pin": "M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11zm0-8a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
-            "link": "M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.2 1.2",
-        }
-        return (
-            f'<svg class="c-icon" viewBox="0 0 24 24" aria-hidden="true">'
-            f'<path d="{glyphs[name]}" fill="none" stroke="currentColor" stroke-width="1.7" '
-            f'stroke-linejoin="round"/></svg>'
-        )
+    def item(kind: str, text: str) -> str:
+        return f'<span class="c-item">{_contact_icon(kind)}{_esc(text)}</span>'
 
-    parts = "".join(f'<span class="c-item">{icon(name)}{_esc(text)}</span>' for name, text in bits)
+    # Sample header row is email on the left and the city on the right.
+    # Phone stays with the email. A long link goes on its own line so the
+    # city does not wrap under the name.
+    spread = style.contact_layout != "stack" and style.header_bar_color and style.name_align == "left"
+    if spread:
+        left_bits = []
+        if email:
+            left_bits.append(item("mail", email))
+        if phone:
+            left_bits.append(item("phone", phone))
+        right = item("pin", location) if location else ""
+        row = (
+            f'<div class="contact row spread">'
+            f'<span class="c-left">{"".join(left_bits)}</span>'
+            f'<span class="c-right">{right}</span>'
+            f"</div>"
+        )
+        extra = f'<div class="contact extra">{item("link", linkedin)}</div>' if linkedin else ""
+        return row + extra
+
+    bits: list[str] = []
+    if email:
+        bits.append(item("mail", email))
+    if phone:
+        bits.append(item("phone", phone))
+    if location:
+        bits.append(item("pin", location))
+    if linkedin:
+        bits.append(item("link", linkedin))
     align = "center" if style.contact_align == "center" and style.header_bar_color is None else "left"
     layout = "stack" if style.contact_layout == "stack" else "row"
-    spread = " spread" if layout == "row" and style.header_bar_color and style.name_align == "left" else ""
-    return f'<div class="contact {layout} {align}{spread}">{parts}</div>'
+    return f'<div class="contact {layout} {align}">{"".join(bits)}</div>'
 
 
 def _skills_html(resume: TailoredResumeContent) -> str:
@@ -626,10 +706,11 @@ def _jobs_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     company_style = []
     if style.company_italic:
         company_style.append("font-style:italic")
-    if style.company_bold:
-        company_style.append("font-weight:700")
+    # The title cell is bold. The company stays regular unless the sample bolds it.
+    company_style.append("font-weight:700" if style.company_bold else "font-weight:400")
     company_style.append(f"color:{style.company_color}")
     company_css = ";".join(company_style)
+    terms = _skill_terms(resume)
     blocks: list[str] = []
     for job in resume.experience:
         title = _esc(job.title)
@@ -653,7 +734,7 @@ def _jobs_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
                 "</tr></table>"
             )
         bullets = "".join(
-            f'<p class="duty"><span class="mark">&#8226;</span>{_esc(bullet)}</p>'
+            f'<p class="duty"><span class="mark">&#8226;</span>{_with_bold_terms(bullet, terms)}</p>'
             for bullet in job.bullets
             if bullet and bullet.strip()
         )
@@ -720,7 +801,8 @@ def _column_html(style: TemplateStyle, resume: TailoredResumeContent, sidebar: b
         if in_side != sidebar:
             continue
         if kind == "summary" and resume.summary:
-            pieces.append(_section(style, kind, "Summary", f'<p class="summary">{_esc(resume.summary)}</p>', sidebar))
+            summary = _with_bold_terms(resume.summary, _skill_terms(resume))
+            pieces.append(_section(style, kind, "Summary", f'<p class="summary">{summary}</p>', sidebar))
         elif kind == "skills":
             pieces.append(_section(style, kind, "Skills", _skills_html(resume), sidebar))
         elif kind == "experience":
@@ -738,11 +820,10 @@ def _column_html(style: TemplateStyle, resume: TailoredResumeContent, sidebar: b
 
 def render_template_style_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     """Fill the measured style with tailored content. Pagination is Chromium's."""
-    headline = ""
-    if resume.experience and resume.experience[0].title:
-        headline = f'<p class="headline">{_esc(resume.experience[0].title)}</p>'
+    headline_text = resume.experience[0].title.strip() if resume.experience and resume.experience[0].title else ""
+    headline = f'<p class="headline">{_esc(headline_text)}</p>' if headline_text else ""
     header_inner = (
-        f'<h1>{_esc(resume.contact.name)}</h1>'
+        f'<h1>{_esc(_display_name(resume.contact.name, headline_text))}</h1>'
         f'{headline}'
         f'{_contact_html(style, resume)}'
     )
@@ -800,15 +881,18 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
   @page :first {{ margin-top: {first_margin}; }}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; padding: 0; font-family: {style.font_family}; color: {style.body_color}; font-size: {style.body_size}pt; line-height: 1.38; }}
-  h1 {{ margin: 0; font-size: {style.name_size}pt; font-weight: 700; line-height: 1.15; text-align: {style.name_align}; }}
-  .headline {{ margin: 3pt 0 0; font-size: {style.headline_size}pt; color: {style.headline_color}; font-style: {"italic" if style.headline_italic else "normal"}; font-weight: {"400" if style.headline_italic else "400"}; text-align: {style.name_align}; }}
+  h1 {{ margin: 0; font-size: {style.name_size}pt; font-weight: 700; line-height: 1.05; text-align: {style.name_align}; }}
+  .headline {{ margin: 2pt 0 0; font-size: {style.headline_size}pt; color: {style.headline_color}; font-style: {"italic" if style.headline_italic else "normal"}; font-weight: 400; text-align: {style.name_align}; }}
   header.plain {{ margin: 0 0 8pt; text-align: {style.name_align}; }}
-  .contact {{ margin-top: 6pt; font-size: {max(style.body_size - 0.5, 9):.1f}pt; }}
+  .contact {{ margin-top: 8pt; font-size: {max(style.body_size - 0.5, 9):.1f}pt; font-weight: 400; }}
   .contact.row {{ display: flex; flex-wrap: wrap; gap: 8pt 16pt; align-items: center; }}
   .contact.center {{ justify-content: center; }}
-  .contact.spread {{ justify-content: space-between; }}
+  .contact.spread {{ flex-wrap: nowrap; justify-content: space-between; gap: 12pt; }}
+  .contact.extra {{ margin-top: 3pt; }}
   .contact.stack {{ display: flex; flex-direction: column; gap: 3pt; align-items: { "center" if style.contact_align == "center" else "flex-start" }; }}
-  .c-item {{ display: inline-flex; align-items: center; gap: 4pt; }}
+  .c-left {{ display: inline-flex; gap: 14pt; align-items: center; min-width: 0; }}
+  .c-right {{ margin-left: auto; white-space: nowrap; }}
+  .c-item {{ display: inline-flex; align-items: center; gap: 5pt; }}
   .c-icon {{ width: 11pt; height: 11pt; flex: 0 0 auto; }}
   h2.sec {{ margin: 12pt 0 5pt; font-size: {style.heading_size}pt; font-weight: 700; color: {style.heading_color}; letter-spacing: 0.02em; display: flex; align-items: center; gap: 6pt; }}
   h2.under {{ border-bottom: 1px solid {style.heading_color}; padding-bottom: 2pt; }}
@@ -819,6 +903,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
   table.job-header {{ width: 100%; border-collapse: collapse; }}
   table.job-header td {{ padding: 0; vertical-align: baseline; font-size: {style.job_header_size}pt; }}
   .job-title {{ font-weight: 700; }}
+  .job-title .company {{ font-weight: 400; }}
   .job-dates {{ text-align: right; white-space: nowrap; font-weight: 400; padding-left: 10pt; }}
   .company {{ margin-top: 1pt; }}
   .duty {{ margin: 0 0 2pt; padding-left: 11pt; position: relative; }}

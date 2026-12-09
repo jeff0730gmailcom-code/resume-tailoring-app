@@ -11,7 +11,7 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.models.schemas import ContactInfo, EducationEntry, ExperienceEntry, SkillCategories, TailoredResumeContent
-from app.services.template_style import analyze_template_pdf, render_template_style_html
+from app.services.template_style import TemplateStyle, analyze_template_pdf, render_template_style_html
 
 
 def _write(path: Path, draw) -> None:
@@ -115,3 +115,46 @@ def test_sidebar_template_puts_skills_in_the_bar(tmp_path: Path):
     assert "Education" in aside or "EDUCATION" in aside
     assert "Professional Experience" in main or "PROFESSIONAL EXPERIENCE" in main
     assert "Northwind" in main
+
+
+def test_header_follows_sample_name_contact_and_bold_keywords():
+    style = TemplateStyle(
+        header_bar_color="#000000",
+        name_color="#ffffff",
+        name_align="left",
+        heading_has_icon=True,
+        job_pattern="title_company_dates",
+        company_bold=False,
+        section_order=["summary", "experience"],
+    )
+    resume = TailoredResumeContent(
+        contact=ContactInfo(
+            name="Sean Johnston Senior Software Engineer",
+            email="sean@example.com",
+            phone="+17723617147",
+            location="+1 (415) Tavares, Florida, United States",
+            linkedin="https://www.linkedin.com/in/sean",
+        ),
+        summary="Builds production systems with Python and FastAPI.",
+        skills=SkillCategories(languages=["Python"], backend=["FastAPI"]),
+        experience=[
+            ExperienceEntry(
+                title="Senior Software Engineer",
+                company="Northwind",
+                dates="01/2024 – Present",
+                bullets=["Shipped FastAPI services for the analytics platform."],
+            )
+        ],
+        education=[],
+    )
+    html = render_template_style_html(style, resume)
+    assert "<h1>Sean Johnston</h1>" in html
+    assert "Senior Software Engineer</p>" in html
+    assert 'class="c-right"' in html
+    assert "Tavares, Florida, United States" in html
+    assert "+1 (415)" not in html
+    assert html.index("sean@example.com") < html.index("Tavares, Florida")
+    assert "<strong>Python</strong>" in html
+    assert "<strong>FastAPI</strong>" in html
+    assert "font-weight:400" in html
+    assert "contact extra" in html
