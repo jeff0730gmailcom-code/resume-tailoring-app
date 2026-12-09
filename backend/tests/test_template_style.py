@@ -216,7 +216,9 @@ def test_measured_header_keeps_the_sample_slots_and_skill_labels():
     )
     html = render_template_style_html(style, resume)
     assert "height: 137.2pt" in html
-    assert "left: 291.0pt" in html
+    assert "left: 275.0pt" in html
+    assert "margin: 28pt 0 28pt 0" in html
+    assert "width: calc(100% + 40pt + 40pt)" in html
     assert "sean@example.com" in html
     assert "Tavares, Florida, United States" in html
     assert "+17723617147" not in html

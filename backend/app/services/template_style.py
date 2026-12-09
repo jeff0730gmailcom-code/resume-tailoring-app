@@ -1128,8 +1128,13 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
     elif style.sidebar_color:
         page_margin = f"28pt {right_margin} 28pt 0"
     else:
-        page_top = "28pt" if style.header_bar_color else "32pt"
-        page_margin = f"{page_top} {right_margin} 28pt {left_margin}"
+        # A header band has to be painted on the page itself. A side page
+        # margin clips it, which leaves the white frame around the sample's
+        # black bar. Inset the text with padding instead.
+        if style.header_bar_color:
+            page_margin = "28pt 0 28pt 0"
+        else:
+            page_margin = f"32pt {right_margin} 28pt {left_margin}"
     sidebar_html = ""
     if style.sidebar_color:
         sidebar_html = f'<aside>{_column_html(style, resume, sidebar=True)}</aside>'
@@ -1150,12 +1155,15 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
         bleed_left = left_margin if not style.sidebar_color else "0"
         bleed_right = right_margin if not style.sidebar_color else "0"
         measured = style.header_bar_height > 0 and style.name_top > 0
+        full_width = ""
+        if bleed_left != "0":
+            full_width = f"width: calc(100% + {bleed_left} + {bleed_right}); "
         if measured:
             right_rule = ""
             if style.contact_right_x > 0:
-                # Place the city on the same page x the sample uses. The icon sits
-                # just to the left of that x, which is where the sample draws it.
-                right_left = style.contact_right_x - style.margin_left
+                # contact_right_x is the city text. The icon and its gap sit to the
+                # left of that text, matching the sample.
+                right_left = style.contact_right_x - style.margin_left - 16
                 right_rule = (
                     f"header.bar .c-right {{ position: absolute; left: {right_left:.1f}pt; "
                     f"top: 0; margin-left: 0; }}"
@@ -1174,7 +1182,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
                 )
             bar_rule = (
                 f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
-                f"position: relative; height: {style.header_bar_height:.1f}pt; overflow: hidden; "
+                f"position: relative; height: {style.header_bar_height:.1f}pt; overflow: hidden; {full_width}"
                 f"margin: 0 -{bleed_right} {style.after_header:.1f}pt -{bleed_left}; padding: 0; }} "
                 f"header.bar h1 {{ position: absolute; top: {style.name_top:.1f}pt; left: {left_margin}; "
                 f"right: {right_margin}; margin: 0; line-height: 1; }} "
@@ -1186,11 +1194,14 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
             horizontal = f"-{bleed_right}" if bleed_left != "0" else "0"
             left_edge = f"-{bleed_left}" if bleed_left != "0" else "0"
             bar_rule = (
-                f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
+                f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; {full_width}"
                 f"margin: 0 {horizontal} {style.after_header:.1f}pt {left_edge}; padding: 22pt {left_margin} 16pt; }} "
                 f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }}"
             )
     first_margin = "0" if style.header_bar_color else "28pt"
+    text_inset = ""
+    if style.header_bar_color and not style.sidebar_color:
+        text_inset = f"main {{ padding-left: {left_margin}; padding-right: {right_margin}; }}"
     if style.body_leading and style.body_size:
         line_height = f"{style.body_leading / style.body_size:.3f}"
     else:
@@ -1242,6 +1253,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
   .plain {{ margin: 0; }}
   h2.sec, table.job-header, .company {{ break-after: avoid; page-break-after: avoid; }}
   .skill, .edu {{ break-inside: avoid; page-break-inside: avoid; }}
+  {text_inset}
   {bar_rule}
   {side_rule}
 </style>
