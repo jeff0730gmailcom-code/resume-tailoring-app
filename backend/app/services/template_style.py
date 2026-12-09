@@ -31,7 +31,7 @@ _DEGREE_RE = re.compile(r"\b(bachelor|master|degree|ph\.?d|b\.?sc|m\.?sc|diploma
 _SCHOOL_RE = re.compile(r"\b(university|college|faculty|institute|school)\b", re.IGNORECASE)
 # A phone glued onto the front of a city line ("+1 (415) Tavares, Florida").
 _LEADING_PHONE_RE = re.compile(r"^\+?\d[\d\s().-]{5,}\s+")
-_SKILL_LABEL_RE = re.compile(r"^([A-Z][A-Za-z0-9 +/&-]{1,28}):\s+\S")
+_SKILL_LABEL_RE = re.compile(r"^([A-Z][A-Za-z0-9 +/&-]{1,40}):")
 _TEST_TOOL_RE = re.compile(
     r"\b(junit|mockito|pytest|jest|playwright|cypress|selenium|unittest|rspec|phpunit|mocha|vitest)\b",
     re.IGNORECASE,
@@ -157,7 +157,7 @@ def _css_font(font_name: str) -> str:
     if "source sans" in lower or "sourcesans" in lower:
         return "'Source Sans 3', Calibri, \"Segoe UI\", Arial, sans-serif"
     if "roboto" in lower:
-        return '"Segoe UI", Calibri, Arial, sans-serif'
+        return "Roboto, \"Segoe UI\", Calibri, Arial, sans-serif"
     if any(token in lower for token in ("georgia", "times", "cambria", "garamond", "serif")):
         return 'Georgia, "Times New Roman", serif'
     return '"Segoe UI", Calibri, Arial, sans-serif'
@@ -426,15 +426,23 @@ def _skill_labels(
     headings: list[tuple[_Line, str]],
     sidebar: tuple[str, str, float] | None,
 ) -> list[str]:
-    heading = next((line for line, kind in headings if kind == "skills" and not _in_sidebar(line, sidebar)), None)
+    heading = next((line for line, kind in headings if kind == "skills" and _in_sidebar(line, sidebar)), None)
     if heading is None:
         heading = next((line for line, kind in headings if kind == "skills"), None)
     if heading is None:
         return []
+    heading_in_sidebar = _in_sidebar(heading, sidebar)
     labels: list[str] = []
-    for line in _lines_after(lines, heading, limit=40):
-        if _in_sidebar(line, sidebar):
+    started = False
+    for line in lines:
+        if not started:
+            if line is heading:
+                started = True
             continue
+        if _in_sidebar(line, sidebar) != heading_in_sidebar:
+            continue
+        if _heading_kind(line.text) and len(line.text) <= 40:
+            break
         match = _SKILL_LABEL_RE.match(line.text.strip())
         if match is None:
             continue
@@ -881,12 +889,17 @@ def _contact_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     return f'<div class="contact {layout} {align}">{"".join(bits)}</div>'
 
 
-def _label_bucket(label: str) -> str:
+def _label_buckets(label: str) -> list[str]:
+    """Buckets a printed skill heading owns. One heading can cover two."""
     key = label.lower().strip()
+    if "cloud" in key and "devops" in key:
+        return ["cloud", "devops"]
+    if key.startswith("ai") or "machine learning" in key:
+        return ["ai"]
     for name, bucket in _LABEL_BUCKETS:
         if key == name or key.startswith(name):
-            return bucket
-    return ""
+            return [bucket]
+    return []
 
 
 def _skill_pools(resume: TailoredResumeContent, labels: list[str]) -> dict[str, list[str]]:
@@ -894,7 +907,7 @@ def _skill_pools(resume: TailoredResumeContent, labels: list[str]) -> dict[str, 
         field: [value.strip() for value in getattr(resume.skills, field) if value and value.strip()]
         for field in _SKILL_FIELDS
     }
-    wants_testing = any(_label_bucket(label) == "testing" for label in labels)
+    wants_testing = any("testing" in _label_buckets(label) for label in labels)
     if not wants_testing:
         return pools
     moved: list[str] = []
@@ -915,7 +928,7 @@ def _skills_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     if not labels:
         labels = ["Languages", "Backend", "Frontend", "Cloud", "DevOps", "Databases", "AI", "Tools"]
     pools = _skill_pools(resume, labels)
-    label_buckets = [_label_bucket(label) for label in labels]
+    label_buckets = [_label_buckets(label) for label in labels]
     default_labels = {
         "languages": "Languages",
         "backend": "Backend",
@@ -930,7 +943,7 @@ def _skills_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     # A template that already names every bucket keeps those names.
     # Cloud and tools fold into DevOps and Engineering when the file uses those labels.
     if style.skill_labels:
-        covered = {bucket for bucket in label_buckets if bucket}
+        covered = {bucket for group in label_buckets for bucket in group}
         for field, fallback in default_labels.items():
             if field in covered or field in {"testing"}:
                 continue
@@ -939,21 +952,23 @@ def _skills_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
             if field in {"cloud", "tools"} and "engineering" in covered:
                 continue
             labels.append(fallback)
-            label_buckets.append(field)
+            label_buckets.append([field])
 
+    covered = {bucket for group in label_buckets for bucket in group}
     used: set[str] = set()
     rows: list[tuple[str, list[str]]] = []
-    for label, bucket in zip(labels, label_buckets):
+    for label, buckets in zip(labels, label_buckets):
         values: list[str] = []
-        if bucket and bucket not in used:
-            values.extend(pools.get(bucket, []))
-            used.add(bucket)
-        if bucket == "devops" and "cloud" not in label_buckets and "cloud" not in used:
+        for bucket in buckets:
+            if bucket and bucket not in used:
+                values.extend(pools.get(bucket, []))
+                used.add(bucket)
+        if "devops" in buckets and "cloud" not in covered and "cloud" not in used:
             values.extend(pools.get("cloud", []))
             used.add("cloud")
-        if bucket == "engineering":
+        if "engineering" in buckets:
             for extra in ("tools", "cloud"):
-                if extra not in label_buckets and extra not in used:
+                if extra not in covered and extra not in used:
                     values.extend(pools.get(extra, []))
                     used.add(extra)
         cleaned = [value for value in values if value]
@@ -1080,30 +1095,49 @@ def _column_html(style: TemplateStyle, resume: TailoredResumeContent, sidebar: b
     return "".join(pieces)
 
 
-def _embedded_font_css() -> str:
-    """Source Sans 3, the metric stand-in for the Source Sans Pro files FlowCV embeds."""
+def _embedded_font_css(font_family: str) -> str:
+    """Embed the measured family. FlowCV uses Source Sans Pro or Roboto."""
     global _FONT_CSS
-    if _FONT_CSS is not None:
-        return _FONT_CSS
-    folder = Path(__file__).resolve().parent.parent / "fonts"
-    faces: list[str] = []
-    for weight, slant, filename in (
-        ("400", "normal", "source-sans-3-400.woff2"),
-        ("700", "normal", "source-sans-3-700.woff2"),
-        ("400", "italic", "source-sans-3-400i.woff2"),
-        ("700", "italic", "source-sans-3-700i.woff2"),
-    ):
-        path = folder / filename
-        if not path.is_file():
-            continue
-        payload = base64.b64encode(path.read_bytes()).decode("ascii")
-        faces.append(
-            "@font-face { font-family: 'Source Sans 3'; "
-            f"src: url(data:font/woff2;base64,{payload}) format('woff2'); "
-            f"font-weight: {weight}; font-style: {slant}; font-display: swap; }}"
-        )
-    _FONT_CSS = "\n".join(faces)
-    return _FONT_CSS
+    if _FONT_CSS is None:
+        folder = Path(__file__).resolve().parent.parent / "fonts"
+        faces: list[str] = []
+        for family, files in (
+            (
+                "Source Sans 3",
+                (
+                    ("400", "normal", "source-sans-3-400.woff2"),
+                    ("700", "normal", "source-sans-3-700.woff2"),
+                    ("400", "italic", "source-sans-3-400i.woff2"),
+                    ("700", "italic", "source-sans-3-700i.woff2"),
+                ),
+            ),
+            (
+                "Roboto",
+                (
+                    ("400", "normal", "roboto-400.woff2"),
+                    ("700", "normal", "roboto-700.woff2"),
+                    ("400", "italic", "roboto-400i.woff2"),
+                    ("700", "italic", "roboto-700i.woff2"),
+                ),
+            ),
+        ):
+            for weight, slant, filename in files:
+                path = folder / filename
+                if not path.is_file():
+                    continue
+                payload = base64.b64encode(path.read_bytes()).decode("ascii")
+                faces.append(
+                    f"@font-face {{ font-family: '{family}'; "
+                    f"src: url(data:font/woff2;base64,{payload}) format('woff2'); "
+                    f"font-weight: {weight}; font-style: {slant}; font-display: swap; }}"
+                )
+        _FONT_CSS = "\n".join(faces)
+    wanted = []
+    if "Source Sans 3" in font_family:
+        wanted.append("Source Sans 3")
+    if "Roboto" in font_family:
+        wanted.append("Roboto")
+    return "\n".join(line for line in _FONT_CSS.split("\n") if any(name in line for name in wanted))
 
 
 def render_template_style_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
@@ -1122,11 +1156,12 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
 
     left_margin = f"{style.margin_left:.0f}pt"
     right_margin = f"{style.margin_right:.0f}pt"
-    side_width = f"{style.sidebar_width_ratio * 100:.1f}%"
-    if style.sidebar_color and style.sidebar_side == "right":
-        page_margin = f"28pt 0 28pt {left_margin}"
-    elif style.sidebar_color:
-        page_margin = f"28pt {right_margin} 28pt 0"
+    side_width = f"{style.sidebar_width_ratio * 595:.0f}pt"
+    if style.sidebar_color:
+        # The bar has to be painted in the page box itself. A page margin
+        # clips a fixed bar, which leaves a white frame around the sample's
+        # sidebar. Inset the text with a repeating table header instead.
+        page_margin = "0"
     else:
         # A header band has to be painted on the page itself. A side page
         # margin clips it, which leaves the white frame around the sample's
@@ -1136,20 +1171,40 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
         else:
             page_margin = f"32pt {right_margin} 28pt {left_margin}"
     sidebar_html = ""
-    if style.sidebar_color:
-        sidebar_html = f'<aside>{_column_html(style, resume, sidebar=True)}</aside>'
     main_html = f'<main>{header}{_column_html(style, resume, sidebar=False)}</main>'
     side_rule = ""
     if style.sidebar_color:
         edge = "right" if style.sidebar_side == "right" else "left"
+        outer_edge = "left" if edge == "right" else "right"
+        outer_pad = left_margin if edge == "right" else right_margin
+        # The color plate is fixed, so the blue bar is on every page. The text
+        # is a normal float, so Skills and Education are printed once. A
+        # repeating table header keeps later pages inset without a page margin,
+        # which would clip the bar.
         side_rule = (
-            f"aside {{ position: fixed; top: 0; {edge}: 0; width: {side_width}; height: 842pt; "
+            f".side-plate {{ position: fixed; top: -8pt; {edge}: 0; width: {side_width}; height: 858pt; "
+            f"background: {style.sidebar_color}; z-index: 0; }} "
+            f"aside {{ float: {edge}; width: {side_width}; position: relative; z-index: 1; "
             f"background: {style.sidebar_color}; color: {style.sidebar_text_color}; "
-            f"padding: 22pt 14pt 22pt 16pt; box-sizing: border-box; overflow: hidden; }} "
-            f"aside .sec, aside .skill, aside .edu, aside .summary, aside .edu-strong, aside .edu-dates "
-            f"{{ color: {style.sidebar_text_color}; }} "
-            f"main {{ margin-{edge}: {side_width}; padding-{edge}: 12pt; box-sizing: border-box; }}"
+            f"padding: 5pt 12pt 12pt 23pt; box-sizing: border-box; }} "
+            f"aside .sec, aside .skill, aside .edu, aside .summary, aside .edu-strong, aside .edu-dates, "
+            f"aside h2.under {{ color: {style.sidebar_text_color}; border-color: {style.sidebar_text_color}; }} "
+            f"aside > section:first-child h2.sec {{ margin-top: 0; }} "
+            f"table.sheet {{ width: 100%; border-collapse: collapse; }} "
+            f"table.sheet > thead > tr > td, table.sheet > tfoot > tr > td {{ height: 26pt; padding: 0; border: 0; }} "
+            f"table.sheet > tbody > tr > td {{ padding: 0; border: 0; vertical-align: top; }} "
+            f"main {{ margin-{edge}: {side_width}; padding-{edge}: 12pt; padding-{outer_edge}: {outer_pad}; "
+            f"box-sizing: border-box; }}"
         )
+        sidebar_html = (
+            '<div class="side-plate"></div>'
+            '<table class="sheet"><thead><tr><td></td></tr></thead>'
+            '<tfoot><tr><td></td></tr></tfoot><tbody><tr><td>'
+            f'<aside>{_column_html(style, resume, sidebar=True)}</aside>'
+            f'{main_html}'
+            '</td></tr></tbody></table>'
+        )
+        main_html = ""
     bar_rule = ""
     if style.header_bar_color:
         bleed_left = left_margin if not style.sidebar_color else "0"
@@ -1202,7 +1257,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
                 f"margin: 0 {horizontal} {style.after_header:.1f}pt {left_edge}; padding: 22pt {left_margin} 16pt; }} "
                 f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }}"
             )
-    if style.header_bar_color:
+    if style.header_bar_color or style.sidebar_color:
         first_page = "@page :first { margin: 0; }"
     else:
         first_page = "@page :first { margin-top: 28pt; }"
@@ -1214,7 +1269,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
     else:
         line_height = "1.38"
     contact_pt = style.contact_size if style.contact_size else max(style.body_size - 0.5, 9)
-    font_css = _embedded_font_css() if "Source Sans 3" in style.font_family else ""
+    font_css = _embedded_font_css(style.font_family)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>

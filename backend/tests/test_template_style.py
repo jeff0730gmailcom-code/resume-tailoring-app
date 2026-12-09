@@ -106,6 +106,7 @@ def test_sidebar_template_puts_skills_in_the_bar(tmp_path: Path):
     assert style.education_in_sidebar is True
     assert style.job_pattern == "title_dates_company"
     assert style.header_bar_color is None
+    assert style.skill_labels == ["Languages"]
     html = render_template_style_html(style, _resume())
     assert "<aside>" in html
     assert "position: fixed" in html
@@ -233,3 +234,61 @@ def test_measured_header_keeps_the_sample_slots_and_skill_labels():
     assert "<strong>AI:</strong>" not in html
     assert "font-weight:400" in html
     assert "Source Sans 3" in html
+
+
+def test_sidebar_labels_keep_the_sample_names():
+    style = TemplateStyle(
+        sidebar_color="#1e3a5f",
+        sidebar_side="right",
+        sidebar_text_color="#ffffff",
+        skills_in_sidebar=True,
+        education_in_sidebar=True,
+        skill_labels=[
+            "Languages",
+            "Backend",
+            "Frontend",
+            "Databases",
+            "AI-Native Engineering",
+            "Testing",
+            "Cloud & DevOps",
+            "Engineering",
+        ],
+        section_order=["summary", "skills", "experience", "education"],
+        font_family='Roboto, "Segoe UI", sans-serif',
+    )
+    resume = TailoredResumeContent(
+        contact=ContactInfo(name="Sean Johnston", email="sean@example.com", location="Tavares, Florida"),
+        summary="Builds platforms.",
+        skills=SkillCategories(
+            languages=["Python"],
+            backend=["FastAPI"],
+            frontend=["React"],
+            cloud=["Azure"],
+            devops=["Docker"],
+            databases=["PostgreSQL"],
+            ai=["PyTorch"],
+            tools=["Git", "Pytest"],
+        ),
+        experience=[
+            ExperienceEntry(
+                title="Senior Software Engineer",
+                company="NextLink Labs",
+                dates="11/2022 – 07/2026",
+                bullets=["Shipped services."],
+            )
+        ],
+        education=[EducationEntry(degree="Bachelor's", institution="UCF", dates="2010 – 2014")],
+    )
+    html = render_template_style_html(style, resume)
+    aside = html.split("<aside>", 1)[1].split("</aside>", 1)[0]
+    assert aside.count("SKILLS") + aside.count("Skills") == 1
+    assert "<strong>AI-Native Engineering:</strong> PyTorch" in aside
+    assert "<strong>Cloud &amp; DevOps:</strong> Azure, Docker" in aside or "<strong>Cloud & DevOps:</strong> Azure, Docker" in aside
+    assert "<strong>Engineering:</strong> Git" in aside
+    assert "<strong>Testing:</strong> Pytest" in aside
+    assert "<strong>Cloud:</strong>" not in aside
+    assert "<strong>DevOps:</strong>" not in aside
+    assert "<strong>AI:</strong>" not in aside
+    assert "<strong>Tools:</strong>" not in aside
+    assert "position: fixed" in html
+    assert html.count("<aside>") == 1
