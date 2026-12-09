@@ -292,3 +292,38 @@ def test_sidebar_labels_keep_the_sample_names():
     assert "<strong>Tools:</strong>" not in aside
     assert "position: fixed" in html
     assert html.count("<aside>") == 1
+
+
+def test_centered_header_clusters_contact_on_the_sample_lines():
+    style = TemplateStyle(
+        name_color="#0e374e",
+        name_align="center",
+        name_size=25.5,
+        name_top=23.7,
+        headline_top=57.3,
+        headline_italic=True,
+        contact_top=88.4,
+        contact_size=11.5,
+        contact_fields=["email", "location"],
+        contact_align="center",
+        contact_spread=False,
+        contact_item_gap=12.8,
+        header_block_height=94.3,
+        font_family="'Source Sans 3', sans-serif",
+    )
+    resume = TailoredResumeContent(
+        contact=ContactInfo(name="Sean Johnston", email="sean@example.com", location="Tavares, Florida, United States"),
+        summary="Builds platforms.",
+        skills=SkillCategories(languages=["Python"]),
+        experience=[ExperienceEntry(title="Senior Software Engineer", company="Northwind", dates="2020 – 2024", bullets=["Shipped."])],
+        education=[],
+    )
+    html = render_template_style_html(style, resume)
+    assert 'class="contact row center"' in html
+    assert "column-gap:12.8pt" in html
+    assert 'class="c-right"' not in html
+    assert "height: 94.3pt" in html
+    assert "top: 33.6pt" in html
+    assert "top: 64.7pt" in html
+    assert "margin: 23.7pt" in html
+    assert "color: #0e374e" in html

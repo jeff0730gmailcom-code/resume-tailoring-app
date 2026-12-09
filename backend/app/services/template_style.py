@@ -108,6 +108,11 @@ class TemplateStyle:
     contact_size: float = 0
     contact_fields: list[str] = field(default_factory=list)
     contact_right_x: float = 0
+    # False when email and city sit together in the middle, as on a centered header.
+    contact_spread: bool = True
+    contact_item_gap: float = 16
+    # Distance from the name top to the first section. Zero keeps normal flow.
+    header_block_height: float = 0
     skill_labels: list[str] = field(default_factory=list)
     section_gap: float = 12
     heading_gap: float = 5
@@ -417,8 +422,15 @@ def _apply_contact_geometry(
         return
     style.contact_layout = "row"
     if len(found) >= 2:
+        left = min(found, key=lambda item: item[1].x0)[1]
         right = max(found, key=lambda item: item[1].x0)[1]
         style.contact_right_x = round(right.x0, 1)
+        # Gap from the end of the left text to the start of the right text.
+        # The icon and its gap (about 16pt) sit inside the right item.
+        style.contact_item_gap = round(max(8.0, right.x0 - left.x1 - 16.0), 1)
+        cluster_mid = (left.x0 + right.x1) / 2
+        centered_pair = abs(cluster_mid - left.page_width / 2) < 48 and left.x0 > 120
+        style.contact_spread = not centered_pair
 
 
 def _skill_labels(
@@ -587,6 +599,8 @@ def analyze_template_pdf(pdf_path: Path) -> TemplateStyle | None:
             style.name_top = round(max(0.0, name.y0 - bar_top), 1)
             if headline is not None:
                 style.headline_top = round(max(0.0, headline.y0 - bar_top), 1)
+            if header is None and first_main_heading is not None and first_main_heading.y0 > name.y0:
+                style.header_block_height = round(first_main_heading.y0 - name.y0, 1)
             _apply_contact_geometry(style, raw_lines, sidebar, first_main_heading, bar_top)
 
         body_lines = [line for line in lines if len(line.text) > 80]
@@ -846,6 +860,9 @@ def _contact_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
         if len(filled) == 1:
             kind, text = filled[0]
             return f'<div class="contact row">{item(icons[kind], text)}</div>'
+        if not style.contact_spread:
+            bits = "".join(item(icons[kind], text) for kind, text in filled)
+            return f'<div class="contact row center" style="column-gap:{style.contact_item_gap:.1f}pt">{bits}</div>'
         left = "".join(item(icons[kind], text) for kind, text in filled[:-1])
         right_kind, right_text = filled[-1]
         return (
@@ -1168,6 +1185,8 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
         # black bar. Inset the text with padding instead.
         if style.header_bar_color:
             page_margin = "28pt 0 28pt 0"
+        elif style.header_block_height > 0 and style.name_top > 0:
+            page_margin = f"{style.name_top:.1f}pt {right_margin} 28pt {left_margin}"
         else:
             page_margin = f"32pt {right_margin} 28pt {left_margin}"
     sidebar_html = ""
@@ -1269,6 +1288,25 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
     else:
         line_height = "1.38"
     contact_pt = style.contact_size if style.contact_size else max(style.body_size - 0.5, 9)
+    plain_rule = ""
+    if (
+        not style.header_bar_color
+        and not style.sidebar_color
+        and style.header_block_height > 0
+        and style.headline_top > style.name_top
+    ):
+        # Place the name, title, and contact on the sample's measured lines.
+        # Flow margins were opening a different gap between each row.
+        headline_offset = style.headline_top - style.name_top
+        contact_offset = style.contact_top - style.name_top if style.contact_top > style.name_top else headline_offset + 8
+        plain_rule = (
+            f"header.plain {{ position: relative; height: {style.header_block_height:.1f}pt; margin: 0; }} "
+            f"header.plain h1 {{ position: absolute; top: 0; left: 0; right: 0; margin: 0; line-height: 1; "
+            f"color: {style.name_color}; }} "
+            f"header.plain .headline {{ position: absolute; top: {headline_offset:.1f}pt; left: 0; right: 0; "
+            f"margin: 0; line-height: 1; }} "
+            f"header.plain .contact {{ position: absolute; top: {contact_offset:.1f}pt; left: 0; right: 0; margin: 0; }}"
+        )
     font_css = _embedded_font_css(style.font_family)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1281,7 +1319,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
   {first_page}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; padding: 0; font-family: {style.font_family}; color: {style.body_color}; font-size: {style.body_size}pt; line-height: {line_height}; }}
-  h1 {{ margin: 0; font-size: {style.name_size}pt; font-weight: 700; line-height: 1.05; text-align: {style.name_align}; }}
+  h1 {{ margin: 0; font-size: {style.name_size}pt; font-weight: 700; line-height: 1.05; text-align: {style.name_align}; color: {style.name_color}; }}
   .headline {{ margin: 2pt 0 0; font-size: {style.headline_size}pt; color: {style.headline_color}; font-style: {"italic" if style.headline_italic else "normal"}; font-weight: 400; text-align: {style.name_align}; }}
   header.plain {{ margin: 0 0 8pt; text-align: {style.name_align}; }}
   .contact {{ margin-top: 8pt; font-size: {contact_pt:.1f}pt; font-weight: 400; }}
@@ -1318,6 +1356,7 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
   {text_inset}
   {bar_rule}
   {side_rule}
+  {plain_rule}
 </style>
 </head>
 <body>
