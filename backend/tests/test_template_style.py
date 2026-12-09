@@ -1,0 +1,117 @@
+"""Uploaded resumes keep the style measured from their own PDF."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import fitz
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from app.models.schemas import ContactInfo, EducationEntry, ExperienceEntry, SkillCategories, TailoredResumeContent
+from app.services.template_style import analyze_template_pdf, render_template_style_html
+
+
+def _write(path: Path, draw) -> None:
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    draw(page)
+    document.save(path)
+    document.close()
+
+
+def _resume() -> TailoredResumeContent:
+    return TailoredResumeContent(
+        contact=ContactInfo(name="Sean Johnston", email="sean@example.com", phone="+1 772 000 0000", location="Tavares, FL"),
+        summary="Senior engineer who builds platforms.",
+        skills=SkillCategories(languages=["Python"], backend=["FastAPI"]),
+        experience=[
+            ExperienceEntry(
+                title="Senior Backend Engineer",
+                company="Northwind",
+                dates="01/2022 – Present",
+                bullets=["Built APIs that cut latency by 30%."],
+            )
+        ],
+        education=[
+            EducationEntry(
+                degree="Bachelor's Degree of Computer Science",
+                institution="University of Central Florida",
+                dates="Aug 2010 – May 2014",
+            )
+        ],
+    )
+
+
+def test_header_bar_template_keeps_bar_and_section_order(tmp_path: Path):
+    pdf = tmp_path / "header.pdf"
+
+    def draw(page: fitz.Page) -> None:
+        page.draw_rect(fitz.Rect(0, 0, 595, 130), color=(0, 0, 0), fill=(0, 0, 0))
+        page.insert_text((40, 48), "Adam Novak", fontsize=28, fontname="hebo", color=(1, 1, 1))
+        page.insert_text((40, 78), "Senior Engineer", fontsize=14, fontname="helv", color=(1, 1, 1))
+        page.insert_text((40, 108), "adam@example.com", fontsize=11, fontname="helv", color=(1, 1, 1))
+        page.insert_text((400, 108), "Chorzow, Poland", fontsize=11, fontname="helv", color=(1, 1, 1))
+        page.insert_text((40, 170), "Summary", fontsize=16, fontname="hebo", color=(0, 0, 0))
+        page.insert_text((40, 196), "A long summary paragraph about building software for customers across several products and teams.", fontsize=11, fontname="helv", color=(0, 0, 0))
+        page.insert_text((40, 240), "Skills", fontsize=16, fontname="hebo", color=(0, 0, 0))
+        page.insert_text((40, 266), "Languages: Java, Python", fontsize=11, fontname="helv", color=(0, 0, 0))
+        page.insert_text((40, 310), "Professional Experience", fontsize=16, fontname="hebo", color=(0, 0, 0))
+        page.insert_text((40, 338), "Senior Engineer, Acme    01/2020 – Present", fontsize=13, fontname="hebo", color=(0, 0, 0))
+        page.insert_text((40, 400), "Education", fontsize=16, fontname="hebo", color=(0, 0, 0))
+        page.insert_text((40, 428), "Bachelor's degree Computer Science    09/2011 – 06/2015", fontsize=12, fontname="hebo", color=(0, 0, 0))
+
+    _write(pdf, draw)
+    style = analyze_template_pdf(pdf)
+    assert style is not None
+    assert style.header_bar_color == "#000000"
+    assert style.sidebar_color is None
+    assert style.section_order[:3] == ["summary", "skills", "experience"]
+    assert style.job_pattern == "title_company_dates"
+    html = render_template_style_html(style, _resume())
+    assert "background: #000000" in html
+    assert "Sean Johnston" in html
+    assert "Senior Backend Engineer" in html
+    assert "Northwind" in html
+    assert html.index("Summary") < html.index("Skills") < html.index("Professional Experience")
+
+
+def test_sidebar_template_puts_skills_in_the_bar(tmp_path: Path):
+    pdf = tmp_path / "sidebar.pdf"
+
+    def draw(page: fitz.Page) -> None:
+        page.draw_rect(fitz.Rect(420, 0, 595, 842), color=(0.12, 0.23, 0.37), fill=(0.12, 0.23, 0.37))
+        page.insert_text((28, 40), "Nemanja Stepic", fontsize=20, fontname="hebo", color=(0.07, 0.07, 0.07))
+        page.insert_text((28, 64), "Tech Lead", fontsize=13, fontname="helv", color=(0.12, 0.37, 0.82))
+        page.insert_text((28, 92), "nemanja@example.com", fontsize=11, fontname="helv", color=(0.07, 0.07, 0.07))
+        page.insert_text((28, 112), "Belgrade, Serbia", fontsize=11, fontname="helv", color=(0.07, 0.07, 0.07))
+        page.insert_text((28, 150), "SUMMARY", fontsize=13, fontname="hebo", color=(0.07, 0.07, 0.07))
+        page.insert_text((28, 176), "Senior engineer with a decade of experience building SaaS products for distributed teams worldwide.", fontsize=11, fontname="helv", color=(0.07, 0.07, 0.07))
+        page.insert_text((28, 230), "PROFESSIONAL EXPERIENCE", fontsize=13, fontname="hebo", color=(0.07, 0.07, 0.07))
+        page.insert_text((28, 258), "Tech Lead    09/2023 – Present", fontsize=12, fontname="hebo", color=(0.07, 0.07, 0.07))
+        page.insert_text((28, 276), "Netguru", fontsize=12, fontname="hebo", color=(0.12, 0.37, 0.82))
+        page.insert_text((430, 50), "SKILLS", fontsize=13, fontname="hebo", color=(1, 1, 1))
+        page.insert_text((430, 74), "Languages: Java, Python", fontsize=11, fontname="helv", color=(1, 1, 1))
+        page.insert_text((430, 140), "EDUCATION", fontsize=13, fontname="hebo", color=(1, 1, 1))
+        page.insert_text((430, 164), "Bachelor's Degree", fontsize=11, fontname="hebo", color=(1, 1, 1))
+
+    _write(pdf, draw)
+    style = analyze_template_pdf(pdf)
+    assert style is not None
+    assert style.sidebar_color is not None
+    assert style.sidebar_side == "right"
+    assert style.skills_in_sidebar is True
+    assert style.education_in_sidebar is True
+    assert style.job_pattern == "title_dates_company"
+    assert style.header_bar_color is None
+    html = render_template_style_html(style, _resume())
+    assert "<aside>" in html
+    assert "position: fixed" in html
+    aside = html.split("<aside>", 1)[1].split("</aside>", 1)[0]
+    main = html.split("<main>", 1)[1].split("</main>", 1)[0]
+    assert "Skills" in aside or "SKILLS" in aside
+    assert "Education" in aside or "EDUCATION" in aside
+    assert "Professional Experience" in main or "PROFESSIONAL EXPERIENCE" in main
+    assert "Northwind" in main

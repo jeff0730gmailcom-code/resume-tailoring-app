@@ -1,12 +1,12 @@
-"""Render a filled DOCX (uploaded template) to PDF.
+"""Render an uploaded resume template to PDF in that file's own style.
 
 Order:
-1. Ensure working.docx (copy DOCX, or Word PDF→DOCX with retry)
-2. Fill the sample with tailored content (preserves layout)
-3. Export PDF via mammoth HTML → Playwright (same engine as Mateo/Marek)
-4. If Playwright fails, try Word DOCX→PDF
+1. Measure the uploaded PDF (or its preview) and render tailored content
+   into that style: header bar, sidebar, colors, section order, job lines.
+2. If the file has no measurable text, fill working.docx and export with Word.
+3. Mammoth HTML is only a last resort when Word cannot print the DOCX.
 
-Uploads are never remapped to a different coded Jinja layout.
+Uploads are never remapped to a coded Jinja layout whose name matches the file.
 """
 from __future__ import annotations
 
@@ -92,8 +92,25 @@ async def _ensure_working_docx(template) -> Path | None:
     return None
 
 
+def _style_source_pdf(template) -> Path | None:
+    """The uploaded PDF whose layout should drive the tailored preview."""
+    source = Path(template.source_path) if getattr(template, "source_path", None) else None
+    if source is None:
+        return None
+    if source.suffix.lower() == ".pdf" and source.exists():
+        return source
+    preview = source.parent / "preview.pdf"
+    if preview.exists() and preview.stat().st_size > 0:
+        return preview
+    return None
+
+
 async def _filled_docx_to_pdf(filled_docx: Path, filled_pdf: Path) -> bytes | None:
-    """Export filled DOCX to PDF. Prefer Playwright (Mateo-style); Word is backup."""
+    """Export filled DOCX to PDF. Word keeps the document's formatting; mammoth is last."""
+    ok = await convert_docx_to_pdf(filled_docx, filled_pdf)
+    if ok and filled_pdf.exists() and filled_pdf.stat().st_size > 0:
+        return filled_pdf.read_bytes()
+
     try:
         html = _docx_to_print_html(filled_docx)
         pdf_bytes = await render_html_to_pdf(html)
@@ -106,11 +123,6 @@ async def _filled_docx_to_pdf(filled_docx: Path, filled_pdf: Path) -> bytes | No
             filled_docx,
             exc_info=True,
         )
-
-    ok = await convert_docx_to_pdf(filled_docx, filled_pdf)
-    if ok and filled_pdf.exists() and filled_pdf.stat().st_size > 0:
-        return filled_pdf.read_bytes()
-
     return None
 
 
@@ -121,12 +133,24 @@ async def render_uploaded_template_pdf(
     tailored: TailoredResumeContent,
     work_dir: Path,
 ) -> bytes | None:
-    """Fill the uploaded sample CV and produce PDF bytes."""
+    """Render tailored content in the uploaded sample's own visual style."""
     work_dir.mkdir(parents=True, exist_ok=True)
     filled_docx = work_dir / "filled_template.docx"
     filled_pdf = work_dir / "filled_template.pdf"
     slug = getattr(template, "slug", "?")
     name = getattr(template, "name", "")
+
+    style_pdf = _style_source_pdf(template)
+    if style_pdf is not None:
+        from app.services.template_style import render_uploaded_pdf_html
+
+        html = render_uploaded_pdf_html(style_pdf, tailored)
+        if html:
+            pdf_bytes = await render_html_to_pdf(html)
+            if pdf_bytes:
+                logger.info("Rendered uploaded template %s from its own PDF style", slug)
+                return pdf_bytes
+            logger.warning("Style HTML for uploaded template %s did not render; trying DOCX fill", slug)
 
     working = await _ensure_working_docx(template)
     if working is None:

@@ -436,28 +436,27 @@ async def _render_and_cache_pdf(file_id: str, perf: PerfReport):
 
     pdf_path = file_utils.get_tailored_pdf_path(file_id)
     with perf.stage("PDF Generation"):
-        # Private uploads always render from THAT upload's own Jinja file.
-        # Built-ins use named gallery layouts.
+        # Built-ins use their coded gallery layout. Any uploaded file is
+        # rendered from that file's own style, never from a Jinja layout
+        # picked because the filename contains "nemanja" or "aleksandra".
         named_layout = resolve_render_layout_slug(template)
+        source_path = getattr(template, "source_path", None)
         if named_layout:
             pdf_bytes = await render_pdf(named_layout, tailored)
-        else:
-            jinja_file = (
-                ensure_uploaded_jinja_layout(template)
-                if getattr(template, "source_path", None)
-                else None
+        elif source_path and not getattr(template, "is_builtin", False):
+            pdf_bytes = await render_uploaded_template_pdf(
+                file_id=file_id,
+                template=template,
+                tailored=tailored,
+                work_dir=file_utils.get_file_dir(file_id),
             )
-            if jinja_file is not None:
-                pdf_bytes = await render_pdf_from_file(jinja_file, tailored)
-            elif template_has_jinja_layout(template):
-                pdf_bytes = await render_pdf(template.slug, tailored)
-            else:
-                pdf_bytes = await render_uploaded_template_pdf(
-                    file_id=file_id,
-                    template=template,
-                    tailored=tailored,
-                    work_dir=file_utils.get_file_dir(file_id),
-                )
+            if pdf_bytes is None:
+                jinja_file = ensure_uploaded_jinja_layout(template)
+                pdf_bytes = await render_pdf_from_file(jinja_file, tailored) if jinja_file else None
+        elif template_has_jinja_layout(template):
+            pdf_bytes = await render_pdf(template.slug, tailored)
+        else:
+            pdf_bytes = None
     if pdf_bytes is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

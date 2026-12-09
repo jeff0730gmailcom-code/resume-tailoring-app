@@ -1,0 +1,848 @@
+"""Read an uploaded resume's visual style and rebuild tailored content in it.
+
+Built-in gallery templates stay hand-written Jinja. An uploaded PDF or DOCX
+is a template in its own right: header bar, sidebar, colors, alignment,
+section order, and job-line pattern come from that file, not from a layout
+whose name happens to match the filename.
+"""
+from __future__ import annotations
+
+import html
+import logging
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import fitz
+
+from app.models.schemas import TailoredResumeContent
+from app.services.docx_segmenter import (
+    _DATE_RANGE_RE,
+    _EMAIL_RE,
+    _LOCATION_LIKE_RE,
+    _PHONE_RE,
+    _heading_kind,
+)
+
+logger = logging.getLogger(__name__)
+
+_DEGREE_RE = re.compile(r"\b(bachelor|master|degree|ph\.?d|b\.?sc|m\.?sc|diploma)\b", re.IGNORECASE)
+_SCHOOL_RE = re.compile(r"\b(university|college|faculty|institute|school)\b", re.IGNORECASE)
+
+
+@dataclass
+class TemplateStyle:
+    """Visual rules measured from one uploaded resume."""
+
+    font_family: str = '"Segoe UI", Calibri, Arial, sans-serif'
+    name_size: float = 22
+    name_color: str = "#111111"
+    name_align: str = "left"
+    headline_size: float = 13
+    headline_color: str = "#222222"
+    headline_italic: bool = False
+    body_size: float = 11
+    body_color: str = "#222222"
+    heading_size: float = 13
+    heading_color: str = "#111111"
+    heading_uppercase: bool = False
+    heading_underline: bool = False
+    heading_has_icon: bool = False
+    accent_color: str = "#111111"
+    header_bar_color: str | None = None
+    sidebar_color: str | None = None
+    sidebar_side: str = "right"
+    sidebar_width_ratio: float = 0.30
+    sidebar_text_color: str = "#ffffff"
+    contact_layout: str = "row"
+    contact_align: str = "left"
+    section_order: list[str] = field(default_factory=lambda: ["summary", "skills", "experience", "education"])
+    heading_labels: dict[str, str] = field(default_factory=dict)
+    skills_in_sidebar: bool = False
+    education_in_sidebar: bool = False
+    job_pattern: str = "title_company_dates"
+    job_header_size: float = 12
+    company_italic: bool = False
+    company_bold: bool = False
+    company_color: str = "#222222"
+    edu_pattern: str = "degree_dates_school"
+    margin_left: float = 40
+    margin_right: float = 40
+
+
+@dataclass
+class _Line:
+    text: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    size: float
+    color: int
+    bold: bool
+    italic: bool
+    font: str
+    page: int
+    page_width: float
+    detail_italic: bool = False
+    detail_bold: bool = False
+    detail_color: str = ""
+
+
+def _hex_from_int(color: int) -> str:
+    return f"#{color & 0xFFFFFF:06x}"
+
+
+def _hex_from_fill(fill: tuple | list | None) -> str | None:
+    if not fill or len(fill) < 3:
+        return None
+    red, green, blue = (max(0, min(255, int(round(channel * 255)))) for channel in fill[:3])
+    return f"#{red:02x}{green:02x}{blue:02x}"
+
+
+def _luminance(fill: tuple | list | None) -> float:
+    if not fill or len(fill) < 3:
+        return 1.0
+    red, green, blue = fill[:3]
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _css_font(font_name: str) -> str:
+    lower = (font_name or "").lower()
+    if "source sans" in lower or "sourcesans" in lower:
+        return 'Calibri, "Segoe UI", Arial, sans-serif'
+    if "roboto" in lower:
+        return '"Segoe UI", Calibri, Arial, sans-serif'
+    if any(token in lower for token in ("georgia", "times", "cambria", "garamond", "serif")):
+        return 'Georgia, "Times New Roman", serif'
+    return '"Segoe UI", Calibri, Arial, sans-serif'
+
+
+def _is_bullet_text(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped[0] in "•‣▪●◦○-*":
+        return True
+    return len(stripped) > 90
+
+
+def _merge_rows(lines: list[_Line], sidebar: tuple[str, str, float] | None) -> list[_Line]:
+    """Join fragments that sit on one baseline in the same column.
+
+    FlowCV puts the job dates in a separate text object on the title's
+    baseline, and a sidebar line can share that baseline. Keep columns apart.
+    """
+    if not lines:
+        return []
+    ordered = sorted(lines, key=lambda line: (line.page, line.y0, line.x0))
+    groups: list[list[_Line]] = [[ordered[0]]]
+    for line in ordered[1:]:
+        previous = groups[-1][-1]
+        same_row = line.page == previous.page and abs(line.y0 - previous.y0) <= 2.4
+        same_column = _in_sidebar(line, sidebar) == _in_sidebar(previous, sidebar)
+        if same_row and same_column:
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+
+    merged: list[_Line] = []
+    for group in groups:
+        group.sort(key=lambda line: line.x0)
+        parts: list[str] = []
+        for index, line in enumerate(group):
+            if index and line.x0 - group[index - 1].x1 > 8:
+                parts.append(" ")
+            parts.append(line.text)
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        primary = max(group, key=lambda line: len(line.text))
+        carried = next((line for line in group if line.detail_color or line.detail_italic or line.detail_bold), None)
+        details = [
+            line
+            for line in group
+            if line is not primary and len(line.text.strip()) > 1 and not _DATE_RANGE_RE.search(line.text)
+        ]
+        detail = max(details, key=lambda line: len(line.text)) if details else None
+        merged.append(
+            _Line(
+                text="".join(parts).strip(),
+                x0=min(line.x0 for line in group),
+                y0=min(line.y0 for line in group),
+                x1=max(line.x1 for line in group),
+                y1=max(line.y1 for line in group),
+                size=max(line.size for line in group),
+                color=primary.color,
+                bold=any(line.bold for line in group),
+                italic=any(line.italic for line in group),
+                font=primary.font,
+                page=primary.page,
+                page_width=primary.page_width,
+                detail_italic=bool(carried and carried.detail_italic) or bool(detail and detail.italic),
+                detail_bold=bool(carried and carried.detail_bold) or bool(detail and detail.bold),
+                detail_color=(carried.detail_color if carried and carried.detail_color else "")
+                or (_hex_from_int(detail.color) if detail else ""),
+            )
+        )
+    return merged
+
+
+def _page_lines(page: fitz.Page, page_index: int) -> list[_Line]:
+    lines: list[_Line] = []
+    data = page.get_text("dict")
+    for block in data.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for raw_line in block.get("lines", []):
+            spans = []
+            for span in raw_line.get("spans", []):
+                text = span.get("text") or ""
+                if not text.strip():
+                    continue
+                if float(span.get("size") or 0) < 4:
+                    continue
+                spans.append(span)
+            if not spans:
+                continue
+            primary = max(spans, key=lambda span: len(span.get("text") or ""))
+            text = "".join(span.get("text") or "" for span in spans).strip()
+            if not text:
+                continue
+            x0 = min(span["bbox"][0] for span in spans)
+            y0 = min(span["bbox"][1] for span in spans)
+            x1 = max(span["bbox"][2] for span in spans)
+            y1 = max(span["bbox"][3] for span in spans)
+            flags = int(primary.get("flags") or 0)
+            font = str(primary.get("font") or "")
+            italic = bool(flags & 2) or "italic" in font.lower()
+            bold = bool(flags & 16) or "bold" in font.lower()
+            detail_italic = False
+            detail_bold = False
+            detail_color = ""
+            others = [
+                span
+                for span in spans
+                if span is not primary
+                and len((span.get("text") or "").strip()) > 1
+                and not _DATE_RANGE_RE.search(span.get("text") or "")
+            ]
+            if others:
+                detail = max(others, key=lambda span: len(span.get("text") or ""))
+                detail_font = str(detail.get("font") or "")
+                detail_flags = int(detail.get("flags") or 0)
+                detail_italic = bool(detail_flags & 2) or "italic" in detail_font.lower()
+                detail_bold = bool(detail_flags & 16) or "bold" in detail_font.lower()
+                detail_color = _hex_from_int(int(detail.get("color") or 0))
+            lines.append(
+                _Line(
+                    text=text,
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
+                    size=float(primary.get("size") or 11),
+                    color=int(primary.get("color") or 0),
+                    bold=bold,
+                    italic=italic,
+                    font=font,
+                    page=page_index,
+                    page_width=float(page.rect.width),
+                    detail_italic=detail_italic,
+                    detail_bold=detail_bold,
+                    detail_color=detail_color,
+                )
+            )
+    lines.sort(key=lambda line: (line.page, round(line.y0, 1), line.x0))
+    return lines
+
+
+def _header_bar(page: fitz.Page) -> tuple[str, float] | None:
+    width = float(page.rect.width)
+    height = float(page.rect.height)
+    best: tuple[str, float] | None = None
+    for drawing in page.get_drawings():
+        rect = drawing.get("rect")
+        fill = drawing.get("fill")
+        if rect is None or fill is None:
+            continue
+        if rect.width < width * 0.8 or rect.y0 > 30:
+            continue
+        if rect.height < 48 or rect.height > height * 0.35:
+            continue
+        if _luminance(fill) > 0.45:
+            continue
+        color = _hex_from_fill(fill)
+        if color is None:
+            continue
+        if best is None or rect.height > best[1]:
+            best = (color, float(rect.height))
+    return best
+
+
+def _sidebar(page: fitz.Page) -> tuple[str, str, float] | None:
+    width = float(page.rect.width)
+    height = float(page.rect.height)
+    for drawing in page.get_drawings():
+        rect = drawing.get("rect")
+        fill = drawing.get("fill")
+        if rect is None or fill is None:
+            continue
+        if rect.height < height * 0.65:
+            continue
+        if not (width * 0.16 <= rect.width <= width * 0.46):
+            continue
+        if _luminance(fill) > 0.8:
+            continue
+        color = _hex_from_fill(fill)
+        if color is None:
+            continue
+        side = "left" if rect.x0 < width * 0.2 else "right"
+        return color, side, float(rect.width) / width
+    return None
+
+
+def _has_underline(page: fitz.Page, line: _Line) -> bool:
+    for drawing in page.get_drawings():
+        rect = drawing.get("rect")
+        if rect is None:
+            continue
+        if rect.width < page.rect.width * 0.35 or rect.height > 3.5:
+            continue
+        if line.y1 - 1 <= rect.y0 <= line.y1 + 8:
+            return True
+    return False
+
+
+def _in_sidebar(line: _Line, sidebar: tuple[str, str, float] | None) -> bool:
+    if sidebar is None:
+        return False
+    _color, side, ratio = sidebar
+    if side == "right":
+        return line.x0 > line.page_width * (1 - ratio) - 8
+    return line.x1 < line.page_width * ratio + 8
+
+
+def _contact_kind(text: str) -> str | None:
+    if _EMAIL_RE.search(text):
+        return "email"
+    if _PHONE_RE.search(text):
+        return "phone"
+    if _LOCATION_LIKE_RE.match(text.strip()):
+        return "location"
+    return None
+
+
+def analyze_template_pdf(pdf_path: Path) -> TemplateStyle | None:
+    """Measure layout rules from an uploaded resume PDF. None when it has no text."""
+    try:
+        document = fitz.open(pdf_path)
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not open template PDF %s", pdf_path, exc_info=True)
+        return None
+    try:
+        if document.page_count < 1:
+            return None
+        first = document[0]
+        header = _header_bar(first)
+        sidebar = _sidebar(first)
+        lines: list[_Line] = []
+        for index, page in enumerate(document):
+            lines.extend(_page_lines(page, index))
+        lines = _merge_rows(lines, sidebar)
+        if not lines:
+            return None
+
+        style = TemplateStyle()
+        if header is not None:
+            style.header_bar_color = header[0]
+        if sidebar is not None:
+            style.sidebar_color, style.sidebar_side, style.sidebar_width_ratio = sidebar
+
+        headings: list[tuple[_Line, str]] = []
+        main_headings: list[tuple[_Line, str]] = []
+        for line in lines:
+            kind = _heading_kind(line.text)
+            if kind and len(line.text) <= 40:
+                headings.append((line, kind))
+        if headings:
+            main_headings = [(line, kind) for line, kind in headings if not _in_sidebar(line, sidebar)]
+            style_heading = main_headings[0][0] if main_headings else headings[0][0]
+            style.heading_size = round(style_heading.size, 1)
+            style.heading_color = _hex_from_int(style_heading.color)
+            style.heading_uppercase = style_heading.text.strip().isupper()
+            style.heading_underline = _has_underline(document[style_heading.page], style_heading)
+            order: list[str] = []
+            labels: dict[str, str] = {}
+            for line, kind in headings:
+                if kind not in order and kind in {"summary", "skills", "experience", "education"}:
+                    order.append(kind)
+                    labels[kind] = line.text.strip()
+            if order:
+                style.section_order = order
+            style.heading_labels = labels
+            style.skills_in_sidebar = any(kind == "skills" and _in_sidebar(line, sidebar) for line, kind in headings)
+            style.education_in_sidebar = any(
+                kind == "education" and _in_sidebar(line, sidebar) for line, kind in headings
+            )
+
+        main_heading_lines = [line for line, _kind in headings if not _in_sidebar(line, sidebar)]
+        first_main_heading = main_heading_lines[0] if main_heading_lines else (headings[0][0] if headings else None)
+        if first_main_heading is None:
+            preamble = [line for line in lines if line.page == 0 and not _in_sidebar(line, sidebar)]
+        else:
+            preamble = [
+                line
+                for line in lines
+                if line.page == first_main_heading.page
+                and line.y0 < first_main_heading.y0 - 2
+                and not _in_sidebar(line, sidebar)
+            ]
+        if preamble:
+            name = max(preamble, key=lambda line: line.size)
+            style.name_size = round(name.size, 1)
+            style.name_color = _hex_from_int(name.color)
+            midpoint = (name.x0 + name.x1) / 2
+            style.name_align = "center" if abs(midpoint - name.page_width / 2) < 36 else "left"
+            style.font_family = _css_font(name.font)
+            rest = [line for line in preamble if line is not name]
+            headline = next((line for line in rest if _contact_kind(line.text) is None and line.size >= 10), None)
+            if headline is not None:
+                style.headline_size = round(headline.size, 1)
+                style.headline_color = _hex_from_int(headline.color)
+                style.headline_italic = headline.italic
+            contact_lines = [line for line in rest if line is not headline and _contact_kind(line.text)]
+            if len(contact_lines) >= 2 and abs(contact_lines[0].y0 - contact_lines[1].y0) > 8:
+                style.contact_layout = "stack"
+            else:
+                style.contact_layout = "row"
+            style.contact_align = style.name_align
+
+        body_lines = [line for line in lines if len(line.text) > 80]
+        if body_lines:
+            style.body_size = round(body_lines[0].size, 1)
+            style.body_color = _hex_from_int(body_lines[0].color)
+
+        main_lines = [line for line in lines if not _in_sidebar(line, sidebar) and line.page == 0]
+        if main_lines:
+            style.margin_left = max(28, min(line.x0 for line in main_lines))
+            if sidebar is None:
+                right_gaps = [line.page_width - line.x1 for line in main_lines if line.x1 < line.page_width - 20]
+                if right_gaps:
+                    style.margin_right = max(28, min(right_gaps))
+            else:
+                style.margin_right = style.margin_left
+
+        if main_headings:
+            body_left = min((line.x0 for line in main_lines), default=style.margin_left)
+            style.heading_has_icon = main_headings[0][0].x0 > body_left + 12
+
+        style.job_pattern, style.job_header_size, style.company_italic, style.company_bold, style.company_color = (
+            _job_style(lines, headings, sidebar)
+        )
+        style.edu_pattern = _education_pattern(lines, headings, style.education_in_sidebar)
+        if style.heading_color.lower() not in {"#000000", "#111111", "#222222"}:
+            style.accent_color = style.heading_color
+        elif style.company_color.lower() not in {"#000000", "#111111", "#222222"}:
+            style.accent_color = style.company_color
+        if sidebar is not None:
+            side_lines = [line for line in lines if _in_sidebar(line, sidebar)]
+            if side_lines:
+                style.sidebar_text_color = _hex_from_int(side_lines[0].color)
+        return style
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not read template style from %s", pdf_path, exc_info=True)
+        return None
+    finally:
+        document.close()
+
+
+def _lines_after(lines: list[_Line], heading: _Line, limit: int = 6) -> list[_Line]:
+    """Reading-order lines after one heading, stopping at the next heading."""
+    found = False
+    collected: list[_Line] = []
+    for line in lines:
+        if not found:
+            if line is heading:
+                found = True
+            continue
+        if _heading_kind(line.text) and len(line.text) <= 40:
+            break
+        collected.append(line)
+        if len(collected) >= limit:
+            break
+    return collected
+
+
+def _job_style(
+    lines: list[_Line],
+    headings: list[tuple[_Line, str]],
+    sidebar: tuple[str, str, float] | None,
+) -> tuple[str, float, bool, bool, str]:
+    pattern = "title_company_dates"
+    size = 12.0
+    italic = False
+    bold = False
+    color = "#222222"
+    heading = next((line for line, kind in headings if kind == "experience" and not _in_sidebar(line, sidebar)), None)
+    if heading is None:
+        heading = next((line for line, kind in headings if kind == "experience"), None)
+    if heading is None:
+        return pattern, size, italic, bold, color
+    header_lines: list[_Line] = []
+    for line in _lines_after(lines, heading, limit=12):
+        if _in_sidebar(line, sidebar):
+            continue
+        if _is_bullet_text(line.text) and header_lines:
+            break
+        header_lines.append(line)
+        if len(header_lines) >= 3:
+            break
+    dated = next((line for line in header_lines if _DATE_RANGE_RE.search(line.text)), None)
+    if dated is None:
+        return pattern, size, italic, bold, color
+    size = round(dated.size, 1)
+    before = _DATE_RANGE_RE.split(dated.text)[0]
+    later = [line for line in header_lines if line.y0 > dated.y0 + 2 or line.page > dated.page]
+    company_line = next((line for line in later if not _DATE_RANGE_RE.search(line.text) and len(line.text) < 48), None)
+    if "," in before:
+        pattern = "title_company_dates"
+        italic = dated.detail_italic
+        bold = dated.detail_bold
+        color = dated.detail_color or _hex_from_int(dated.color)
+    elif company_line is not None:
+        pattern = "title_dates_company"
+        italic = company_line.italic or company_line.detail_italic
+        bold = company_line.bold or company_line.detail_bold
+        color = company_line.detail_color or _hex_from_int(company_line.color)
+    return pattern, size, italic, bold, color
+
+
+def _education_pattern(
+    lines: list[_Line],
+    headings: list[tuple[_Line, str]],
+    in_sidebar: bool,
+) -> str:
+    if in_sidebar:
+        return "stacked"
+    heading = next((line for line, kind in headings if kind == "education"), None)
+    if heading is None:
+        return "degree_dates_school"
+    block = _lines_after(lines, heading, limit=4)
+    dated = next((line for line in block if _DATE_RANGE_RE.search(line.text)), None)
+    if dated is None:
+        return "stacked"
+    before = _DATE_RANGE_RE.split(dated.text)[0].strip(" ,")
+    if "," in before and _SCHOOL_RE.search(before.split(",")[0]):
+        return "school_degree_dates"
+    if _DEGREE_RE.search(before):
+        return "degree_dates_school"
+    if _SCHOOL_RE.search(before):
+        return "school_degree_dates"
+    return "degree_dates_school"
+
+
+def _esc(value: str | None) -> str:
+    return html.escape(value or "", quote=True)
+
+
+def _heading_text(style: TemplateStyle, kind: str, fallback: str) -> str:
+    label = style.heading_labels.get(kind) or fallback
+    if style.heading_uppercase:
+        return _esc(label.upper())
+    return _esc(label)
+
+
+def _icon(kind: str) -> str:
+    paths = {
+        "summary": "M6 2h9l5 5v15a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm8 1.5V8h4.5",
+        "skills": "M12 2l2.2 6.6H21l-5.4 4.1 2.1 6.6L12 15.8 6.3 19.3l2.1-6.6L3 8.6h6.8z",
+        "experience": "M4 7h16v13H4zM8 7V5h8v2",
+        "education": "M3 10l9-5 9 5-9 5-9-5zm2.5 3.2V17L12 20l6.5-3v-3.8",
+    }
+    path = paths.get(kind, paths["summary"])
+    return (
+        f'<svg class="sec-icon" viewBox="0 0 24 24" aria-hidden="true">'
+        f'<path d="{path}" fill="none" stroke="currentColor" stroke-width="1.7" '
+        f'stroke-linejoin="round" stroke-linecap="round"/></svg>'
+    )
+
+
+def _contact_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
+    contact = resume.contact
+    bits: list[tuple[str, str]] = []
+    if contact.email:
+        bits.append(("mail", contact.email))
+    if contact.phone:
+        bits.append(("phone", contact.phone))
+    if contact.location:
+        bits.append(("pin", contact.location))
+    if contact.linkedin:
+        bits.append(("link", contact.linkedin))
+    if not bits:
+        return ""
+
+    def icon(name: str) -> str:
+        glyphs = {
+            "mail": "M3 6h18v12H3zM3 7l9 7 9-7",
+            "phone": "M8 3h3l1 5-2 1a12 12 0 0 0 5 5l1-2 5 1v3a2 2 0 0 1-2 2A16 16 0 0 1 6 5a2 2 0 0 1 2-2z",
+            "pin": "M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11zm0-8a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+            "link": "M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.2 1.2",
+        }
+        return (
+            f'<svg class="c-icon" viewBox="0 0 24 24" aria-hidden="true">'
+            f'<path d="{glyphs[name]}" fill="none" stroke="currentColor" stroke-width="1.7" '
+            f'stroke-linejoin="round"/></svg>'
+        )
+
+    parts = "".join(f'<span class="c-item">{icon(name)}{_esc(text)}</span>' for name, text in bits)
+    align = "center" if style.contact_align == "center" and style.header_bar_color is None else "left"
+    layout = "stack" if style.contact_layout == "stack" else "row"
+    spread = " spread" if layout == "row" and style.header_bar_color and style.name_align == "left" else ""
+    return f'<div class="contact {layout} {align}{spread}">{parts}</div>'
+
+
+def _skills_html(resume: TailoredResumeContent) -> str:
+    groups = (
+        ("Languages", resume.skills.languages),
+        ("Backend", resume.skills.backend),
+        ("Frontend", resume.skills.frontend),
+        ("Cloud", resume.skills.cloud),
+        ("DevOps", resume.skills.devops),
+        ("Databases", resume.skills.databases),
+        ("AI", resume.skills.ai),
+        ("Tools", resume.skills.tools),
+    )
+    rows = []
+    for label, values in groups:
+        cleaned = [value.strip() for value in values if value and value.strip()]
+        if not cleaned:
+            continue
+        rows.append(f'<p class="skill"><strong>{_esc(label)}:</strong> {_esc(", ".join(cleaned))}</p>')
+    return "".join(rows)
+
+
+def _jobs_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
+    company_style = []
+    if style.company_italic:
+        company_style.append("font-style:italic")
+    if style.company_bold:
+        company_style.append("font-weight:700")
+    company_style.append(f"color:{style.company_color}")
+    company_css = ";".join(company_style)
+    blocks: list[str] = []
+    for job in resume.experience:
+        title = _esc(job.title)
+        company = _esc(job.company)
+        dates = _esc(job.dates)
+        if style.job_pattern == "title_dates_company":
+            header = (
+                '<table class="job-header"><tr>'
+                f'<td class="job-title">{title}</td>'
+                f'<td class="job-dates">{dates}</td>'
+                "</tr></table>"
+                f'<div class="company" style="{company_css}">{company}</div>'
+            )
+        else:
+            company_html = f'<span class="company" style="{company_css}">{company}</span>' if company else ""
+            comma = ", " if title and company else ""
+            header = (
+                '<table class="job-header"><tr>'
+                f'<td class="job-title"><strong>{title}</strong>{comma}{company_html}</td>'
+                f'<td class="job-dates">{dates}</td>'
+                "</tr></table>"
+            )
+        bullets = "".join(
+            f'<p class="duty"><span class="mark">&#8226;</span>{_esc(bullet)}</p>'
+            for bullet in job.bullets
+            if bullet and bullet.strip()
+        )
+        blocks.append(f'<div class="job">{header}<div class="duties">{bullets}</div></div>')
+    return "".join(blocks)
+
+
+def _education_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
+    blocks: list[str] = []
+    for edu in resume.education:
+        degree = _esc(edu.degree)
+        school = _esc(edu.institution)
+        dates = _esc(edu.dates)
+        if style.edu_pattern == "stacked":
+            body = (
+                f'<div class="edu-strong">{degree}</div>'
+                f'<div class="edu-strong">{school}</div>'
+                f'<div class="edu-dates">{dates}</div>'
+            )
+        elif style.edu_pattern == "school_degree_dates":
+            degree_html = f'<span class="company" style="color:{style.accent_color};font-style:italic">{degree}</span>'
+            body = (
+                '<table class="job-header"><tr>'
+                f'<td><strong>{school}</strong>{", " if school and degree else ""}{degree_html}</td>'
+                f'<td class="job-dates">{dates}</td></tr></table>'
+            )
+        else:
+            body = (
+                '<table class="job-header"><tr>'
+                f'<td><strong>{degree}</strong></td>'
+                f'<td class="job-dates">{dates}</td></tr></table>'
+                f'<div>{school}</div>'
+            )
+        blocks.append(f'<div class="edu">{body}</div>')
+    return "".join(blocks)
+
+
+def _section(style: TemplateStyle, kind: str, fallback: str, inner: str, sidebar: bool) -> str:
+    if not inner:
+        return ""
+    icon = _icon(kind) if style.heading_has_icon and not sidebar else ""
+    underline = " under" if style.heading_underline else ""
+    return (
+        f'<section class="block">'
+        f'<h2 class="sec{underline}">{icon}{_heading_text(style, kind, fallback)}</h2>'
+        f'{inner}</section>'
+    )
+
+
+def _column_html(style: TemplateStyle, resume: TailoredResumeContent, sidebar: bool) -> str:
+    sidebar_kinds = set()
+    if style.skills_in_sidebar:
+        sidebar_kinds.add("skills")
+    if style.education_in_sidebar:
+        sidebar_kinds.add("education")
+    pieces: list[str] = []
+    order = list(style.section_order)
+    if not sidebar:
+        for extra in ("certifications", "languages"):
+            if extra not in order:
+                order.append(extra)
+    for kind in order:
+        in_side = kind in sidebar_kinds
+        if in_side != sidebar:
+            continue
+        if kind == "summary" and resume.summary:
+            pieces.append(_section(style, kind, "Summary", f'<p class="summary">{_esc(resume.summary)}</p>', sidebar))
+        elif kind == "skills":
+            pieces.append(_section(style, kind, "Skills", _skills_html(resume), sidebar))
+        elif kind == "experience":
+            pieces.append(_section(style, kind, "Professional Experience", _jobs_html(style, resume), sidebar))
+        elif kind == "education":
+            pieces.append(_section(style, kind, "Education", _education_html(style, resume), sidebar))
+        elif kind == "certifications" and resume.certifications:
+            items = "".join(f'<p class="duty"><span class="mark">&#8226;</span>{_esc(line)}</p>' for line in resume.certifications)
+            pieces.append(_section(style, kind, "Certifications", items, sidebar))
+        elif kind == "languages" and resume.languages:
+            items = "".join(f'<p class="plain">{_esc(line)}</p>' for line in resume.languages)
+            pieces.append(_section(style, kind, "Languages", items, sidebar))
+    return "".join(pieces)
+
+
+def render_template_style_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
+    """Fill the measured style with tailored content. Pagination is Chromium's."""
+    headline = ""
+    if resume.experience and resume.experience[0].title:
+        headline = f'<p class="headline">{_esc(resume.experience[0].title)}</p>'
+    header_inner = (
+        f'<h1>{_esc(resume.contact.name)}</h1>'
+        f'{headline}'
+        f'{_contact_html(style, resume)}'
+    )
+    if style.header_bar_color:
+        header = f'<header class="bar">{header_inner}</header>'
+    else:
+        header = f'<header class="plain {style.name_align}">{header_inner}</header>'
+
+    left_margin = f"{style.margin_left:.0f}pt"
+    right_margin = f"{style.margin_right:.0f}pt"
+    side_width = f"{style.sidebar_width_ratio * 100:.1f}%"
+    if style.sidebar_color and style.sidebar_side == "right":
+        page_margin = f"28pt 0 28pt {left_margin}"
+    elif style.sidebar_color:
+        page_margin = f"28pt {right_margin} 28pt 0"
+    else:
+        page_margin = f"32pt {right_margin} 28pt {left_margin}"
+    sidebar_html = ""
+    if style.sidebar_color:
+        sidebar_html = f'<aside>{_column_html(style, resume, sidebar=True)}</aside>'
+    main_html = f'<main>{header}{_column_html(style, resume, sidebar=False)}</main>'
+    side_rule = ""
+    if style.sidebar_color:
+        edge = "right" if style.sidebar_side == "right" else "left"
+        side_rule = (
+            f"aside {{ position: fixed; top: 0; {edge}: 0; width: {side_width}; height: 842pt; "
+            f"background: {style.sidebar_color}; color: {style.sidebar_text_color}; "
+            f"padding: 22pt 14pt 22pt 16pt; box-sizing: border-box; overflow: hidden; }} "
+            f"aside .sec, aside .skill, aside .edu, aside .summary, aside .edu-strong, aside .edu-dates "
+            f"{{ color: {style.sidebar_text_color}; }} "
+            f"main {{ margin-{edge}: {side_width}; padding-{edge}: 12pt; box-sizing: border-box; }}"
+        )
+    bar_rule = ""
+    if style.header_bar_color:
+        bleed = left_margin if not style.sidebar_color else "0"
+        bar_rule = (
+            f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
+            f"margin: 0 -{left_margin} 14pt -{left_margin}; padding: 22pt {left_margin} 16pt; }} "
+            f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }}"
+        )
+        if bleed == "0":
+            bar_rule = (
+                f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
+                f"margin: 0 0 14pt; padding: 22pt {left_margin} 16pt; }} "
+                f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }}"
+            )
+    first_margin = "0" if style.header_bar_color else "28pt"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>{_esc(resume.contact.name)}</title>
+<style>
+  @page {{ size: A4; margin: {page_margin}; }}
+  @page :first {{ margin-top: {first_margin}; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 0; font-family: {style.font_family}; color: {style.body_color}; font-size: {style.body_size}pt; line-height: 1.38; }}
+  h1 {{ margin: 0; font-size: {style.name_size}pt; font-weight: 700; line-height: 1.15; text-align: {style.name_align}; }}
+  .headline {{ margin: 3pt 0 0; font-size: {style.headline_size}pt; color: {style.headline_color}; font-style: {"italic" if style.headline_italic else "normal"}; font-weight: {"400" if style.headline_italic else "400"}; text-align: {style.name_align}; }}
+  header.plain {{ margin: 0 0 8pt; text-align: {style.name_align}; }}
+  .contact {{ margin-top: 6pt; font-size: {max(style.body_size - 0.5, 9):.1f}pt; }}
+  .contact.row {{ display: flex; flex-wrap: wrap; gap: 8pt 16pt; align-items: center; }}
+  .contact.center {{ justify-content: center; }}
+  .contact.spread {{ justify-content: space-between; }}
+  .contact.stack {{ display: flex; flex-direction: column; gap: 3pt; align-items: { "center" if style.contact_align == "center" else "flex-start" }; }}
+  .c-item {{ display: inline-flex; align-items: center; gap: 4pt; }}
+  .c-icon {{ width: 11pt; height: 11pt; flex: 0 0 auto; }}
+  h2.sec {{ margin: 12pt 0 5pt; font-size: {style.heading_size}pt; font-weight: 700; color: {style.heading_color}; letter-spacing: 0.02em; display: flex; align-items: center; gap: 6pt; }}
+  h2.under {{ border-bottom: 1px solid {style.heading_color}; padding-bottom: 2pt; }}
+  .sec-icon {{ width: 12pt; height: 12pt; }}
+  .summary {{ margin: 0; }}
+  .skill {{ margin: 0 0 2pt; }}
+  .job {{ margin: 0 0 8pt; }}
+  table.job-header {{ width: 100%; border-collapse: collapse; }}
+  table.job-header td {{ padding: 0; vertical-align: baseline; font-size: {style.job_header_size}pt; }}
+  .job-title {{ font-weight: 700; }}
+  .job-dates {{ text-align: right; white-space: nowrap; font-weight: 400; padding-left: 10pt; }}
+  .company {{ margin-top: 1pt; }}
+  .duty {{ margin: 0 0 2pt; padding-left: 11pt; position: relative; }}
+  .mark {{ position: absolute; left: 0; }}
+  .edu {{ margin: 0 0 4pt; }}
+  .edu-strong {{ font-weight: 700; }}
+  .edu-dates {{ font-weight: 400; }}
+  .plain {{ margin: 0; }}
+  h2.sec, table.job-header, .company {{ break-after: avoid; page-break-after: avoid; }}
+  .duty, .skill, .edu {{ break-inside: avoid; page-break-inside: avoid; }}
+  {bar_rule}
+  {side_rule}
+</style>
+</head>
+<body>
+{sidebar_html}
+{main_html}
+</body>
+</html>"""
+
+
+def render_uploaded_pdf_html(pdf_path: Path, resume: TailoredResumeContent) -> str | None:
+    """HTML for one uploaded resume, or None when the file has no measurable text."""
+    style = analyze_template_pdf(pdf_path)
+    if style is None:
+        return None
+    return render_template_style_html(style, resume)
