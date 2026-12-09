@@ -7,6 +7,7 @@ whose name happens to match the filename.
 """
 from __future__ import annotations
 
+import base64
 import html
 import logging
 import re
@@ -30,6 +31,35 @@ _DEGREE_RE = re.compile(r"\b(bachelor|master|degree|ph\.?d|b\.?sc|m\.?sc|diploma
 _SCHOOL_RE = re.compile(r"\b(university|college|faculty|institute|school)\b", re.IGNORECASE)
 # A phone glued onto the front of a city line ("+1 (415) Tavares, Florida").
 _LEADING_PHONE_RE = re.compile(r"^\+?\d[\d\s().-]{5,}\s+")
+_SKILL_LABEL_RE = re.compile(r"^([A-Z][A-Za-z0-9 +/&-]{1,28}):\s+\S")
+_TEST_TOOL_RE = re.compile(
+    r"\b(junit|mockito|pytest|jest|playwright|cypress|selenium|unittest|rspec|phpunit|mocha|vitest)\b",
+    re.IGNORECASE,
+)
+# Longest label first so "AI Development" wins over "AI".
+_LABEL_BUCKETS = (
+    ("ai development", "ai"),
+    ("machine learning", "ai"),
+    ("front-end", "frontend"),
+    ("front end", "frontend"),
+    ("back-end", "backend"),
+    ("back end", "backend"),
+    ("databases", "databases"),
+    ("database", "databases"),
+    ("languages", "languages"),
+    ("language", "languages"),
+    ("frontend", "frontend"),
+    ("backend", "backend"),
+    ("dev ops", "devops"),
+    ("devops", "devops"),
+    ("testing", "testing"),
+    ("cloud", "cloud"),
+    ("tools", "tools"),
+    ("engineering", "engineering"),
+    ("ai", "ai"),
+)
+_SKILL_FIELDS = ("languages", "backend", "frontend", "cloud", "devops", "databases", "ai", "tools")
+_FONT_CSS: str | None = None
 
 
 @dataclass
@@ -70,6 +100,19 @@ class TemplateStyle:
     edu_pattern: str = "degree_dates_school"
     margin_left: float = 40
     margin_right: float = 40
+    # Measured from the file. Zeros mean "use the flow layout".
+    header_bar_height: float = 0
+    name_top: float = 0
+    headline_top: float = 0
+    contact_top: float = 0
+    contact_size: float = 0
+    contact_fields: list[str] = field(default_factory=list)
+    contact_right_x: float = 0
+    skill_labels: list[str] = field(default_factory=list)
+    section_gap: float = 12
+    heading_gap: float = 5
+    after_header: float = 14
+    body_leading: float = 0
 
 
 @dataclass
@@ -112,7 +155,7 @@ def _luminance(fill: tuple | list | None) -> float:
 def _css_font(font_name: str) -> str:
     lower = (font_name or "").lower()
     if "source sans" in lower or "sourcesans" in lower:
-        return 'Calibri, "Segoe UI", Arial, sans-serif'
+        return "'Source Sans 3', Calibri, \"Segoe UI\", Arial, sans-serif"
     if "roboto" in lower:
         return '"Segoe UI", Calibri, Arial, sans-serif'
     if any(token in lower for token in ("georgia", "times", "cambria", "garamond", "serif")):
@@ -259,10 +302,11 @@ def _page_lines(page: fitz.Page, page_index: int) -> list[_Line]:
     return lines
 
 
-def _header_bar(page: fitz.Page) -> tuple[str, float] | None:
+def _header_bar(page: fitz.Page) -> tuple[str, float, float] | None:
+    """Dark full-width band at the top: color, height, and top edge."""
     width = float(page.rect.width)
     height = float(page.rect.height)
-    best: tuple[str, float] | None = None
+    best: tuple[str, float, float] | None = None
     for drawing in page.get_drawings():
         rect = drawing.get("rect")
         fill = drawing.get("fill")
@@ -278,7 +322,7 @@ def _header_bar(page: fitz.Page) -> tuple[str, float] | None:
         if color is None:
             continue
         if best is None or rect.height > best[1]:
-            best = (color, float(rect.height))
+            best = (color, float(rect.height), float(rect.y0))
     return best
 
 
@@ -326,13 +370,123 @@ def _in_sidebar(line: _Line, sidebar: tuple[str, str, float] | None) -> bool:
 
 
 def _contact_kind(text: str) -> str | None:
-    if _EMAIL_RE.search(text):
+    raw = text.strip()
+    if _EMAIL_RE.search(raw):
         return "email"
-    if _PHONE_RE.search(text):
+    if "linkedin.com" in raw.lower():
+        return "linkedin"
+    if _PHONE_RE.search(raw) and len(raw) < 40:
         return "phone"
-    if _LOCATION_LIKE_RE.match(text.strip()):
+    if _LOCATION_LIKE_RE.match(raw):
+        return "location"
+    if len(raw) <= 48 and raw.count(",") >= 1 and not any(character.isdigit() for character in raw):
         return "location"
     return None
+
+
+def _apply_contact_geometry(
+    style: TemplateStyle,
+    raw_lines: list[_Line],
+    sidebar: tuple[str, str, float] | None,
+    first_heading: _Line | None,
+    bar_top: float,
+) -> None:
+    """Record only the contact slots the sample header actually prints, and where."""
+    found: list[tuple[str, _Line]] = []
+    for line in raw_lines:
+        if line.page != 0 or _in_sidebar(line, sidebar):
+            continue
+        if first_heading is not None and line.y0 >= first_heading.y0 - 2:
+            continue
+        kind = _contact_kind(line.text)
+        if kind:
+            found.append((kind, line))
+    if not found:
+        return
+    found.sort(key=lambda item: (item[1].y0, item[1].x0))
+    kinds: list[str] = []
+    for kind, _line in found:
+        if kind not in kinds:
+            kinds.append(kind)
+    style.contact_fields = kinds
+    tops = [line.y0 for _kind, line in found]
+    style.contact_top = round(max(0.0, min(tops) - bar_top), 1)
+    style.contact_size = round(max(line.size for _kind, line in found), 1)
+    if len(found) >= 2 and abs(found[0][1].y0 - found[-1][1].y0) > 8:
+        style.contact_layout = "stack"
+        return
+    style.contact_layout = "row"
+    if len(found) >= 2:
+        right = max(found, key=lambda item: item[1].x0)[1]
+        style.contact_right_x = round(right.x0, 1)
+
+
+def _skill_labels(
+    lines: list[_Line],
+    headings: list[tuple[_Line, str]],
+    sidebar: tuple[str, str, float] | None,
+) -> list[str]:
+    heading = next((line for line, kind in headings if kind == "skills" and not _in_sidebar(line, sidebar)), None)
+    if heading is None:
+        heading = next((line for line, kind in headings if kind == "skills"), None)
+    if heading is None:
+        return []
+    labels: list[str] = []
+    for line in _lines_after(lines, heading, limit=40):
+        if _in_sidebar(line, sidebar):
+            continue
+        match = _SKILL_LABEL_RE.match(line.text.strip())
+        if match is None:
+            continue
+        label = match.group(1).strip()
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def _measure_spacing(
+    style: TemplateStyle,
+    lines: list[_Line],
+    main_headings: list[tuple[_Line, str]],
+    sidebar: tuple[str, str, float] | None,
+) -> None:
+    if not main_headings:
+        return
+    ordered = [line for line in lines if not _in_sidebar(line, sidebar)]
+    if style.header_bar_height:
+        style.after_header = round(max(6.0, main_headings[0][0].y0 - style.header_bar_height), 1)
+    gaps_before: list[float] = []
+    gaps_after: list[float] = []
+    for heading, _kind in main_headings[1:]:
+        previous = [
+            line
+            for line in ordered
+            if line.page == heading.page and line.y1 < heading.y0 - 1 and line is not heading
+        ]
+        if previous:
+            gaps_before.append(heading.y0 - previous[-1].y1)
+    for heading, _kind in main_headings:
+        following = next(
+            (line for line in ordered if line.page == heading.page and line.y0 > heading.y0 + 1 and line is not heading),
+            None,
+        )
+        if following is not None:
+            gaps_after.append(following.y0 - heading.y0 - heading.size)
+    leadings: list[float] = []
+    body = [line for line in ordered if len(line.text) > 40]
+    for earlier, later in zip(body, body[1:]):
+        gap = later.y0 - earlier.y0
+        if earlier.page == later.page and 10 < gap < 22:
+            leadings.append(gap)
+    if gaps_before:
+        gaps_before.sort()
+        style.section_gap = round(max(8.0, gaps_before[len(gaps_before) // 2]), 1)
+    if gaps_after:
+        gaps_after.sort()
+        style.heading_gap = round(max(2.0, gaps_after[len(gaps_after) // 2]), 1)
+    if leadings and style.body_size:
+        leadings.sort()
+        style.body_leading = round(leadings[len(leadings) // 2], 1)
 
 
 def analyze_template_pdf(pdf_path: Path) -> TemplateStyle | None:
@@ -348,16 +502,19 @@ def analyze_template_pdf(pdf_path: Path) -> TemplateStyle | None:
         first = document[0]
         header = _header_bar(first)
         sidebar = _sidebar(first)
-        lines: list[_Line] = []
+        raw_lines: list[_Line] = []
         for index, page in enumerate(document):
-            lines.extend(_page_lines(page, index))
-        lines = _merge_rows(lines, sidebar)
+            raw_lines.extend(_page_lines(page, index))
+        lines = _merge_rows(raw_lines, sidebar)
         if not lines:
             return None
 
         style = TemplateStyle()
+        bar_top = 0.0
         if header is not None:
             style.header_bar_color = header[0]
+            style.header_bar_height = round(header[1], 1)
+            bar_top = header[2]
         if sidebar is not None:
             style.sidebar_color, style.sidebar_side, style.sidebar_width_ratio = sidebar
 
@@ -419,6 +576,10 @@ def analyze_template_pdf(pdf_path: Path) -> TemplateStyle | None:
             else:
                 style.contact_layout = "row"
             style.contact_align = style.name_align
+            style.name_top = round(max(0.0, name.y0 - bar_top), 1)
+            if headline is not None:
+                style.headline_top = round(max(0.0, headline.y0 - bar_top), 1)
+            _apply_contact_geometry(style, raw_lines, sidebar, first_main_heading, bar_top)
 
         body_lines = [line for line in lines if len(line.text) > 80]
         if body_lines:
@@ -443,6 +604,8 @@ def analyze_template_pdf(pdf_path: Path) -> TemplateStyle | None:
             _job_style(lines, headings, sidebar)
         )
         style.edu_pattern = _education_pattern(lines, headings, style.education_in_sidebar)
+        style.skill_labels = _skill_labels(lines, headings, sidebar)
+        _measure_spacing(style, lines, main_headings, sidebar)
         if style.heading_color.lower() not in {"#000000", "#111111", "#222222"}:
             style.accent_color = style.heading_color
         elif style.company_color.lower() not in {"#000000", "#111111", "#222222"}:
@@ -636,6 +799,19 @@ def _contact_icon(name: str) -> str:
     )
 
 
+def _contact_value(kind: str, resume: TailoredResumeContent) -> str:
+    contact = resume.contact
+    if kind == "email":
+        return (contact.email or "").strip()
+    if kind == "phone":
+        return (contact.phone or "").strip()
+    if kind == "location":
+        return _display_location(contact.location)
+    if kind == "linkedin":
+        return (contact.linkedin or "").strip()
+    return ""
+
+
 def _contact_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     contact = resume.contact
     email = (contact.email or "").strip()
@@ -647,6 +823,29 @@ def _contact_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
 
     def item(kind: str, text: str) -> str:
         return f'<span class="c-item">{_contact_icon(kind)}{_esc(text)}</span>'
+
+    icons = {"email": "mail", "phone": "phone", "location": "pin", "linkedin": "link"}
+    # The sample header lists the slots. A phone or URL the file does not
+    # print is not added, because that changes the bar.
+    if style.contact_fields:
+        filled = [(kind, _contact_value(kind, resume)) for kind in style.contact_fields]
+        filled = [(kind, text) for kind, text in filled if text]
+        if not filled:
+            return ""
+        if style.contact_layout == "stack":
+            bits = "".join(item(icons[kind], text) for kind, text in filled)
+            return f'<div class="contact stack">{bits}</div>'
+        if len(filled) == 1:
+            kind, text = filled[0]
+            return f'<div class="contact row">{item(icons[kind], text)}</div>'
+        left = "".join(item(icons[kind], text) for kind, text in filled[:-1])
+        right_kind, right_text = filled[-1]
+        return (
+            f'<div class="contact row spread">'
+            f'<span class="c-left">{left}</span>'
+            f'<span class="c-right">{item(icons[right_kind], right_text)}</span>'
+            f"</div>"
+        )
 
     # Sample header row is email on the left and the city on the right.
     # Phone stays with the email. A long link goes on its own line so the
@@ -682,24 +881,87 @@ def _contact_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
     return f'<div class="contact {layout} {align}">{"".join(bits)}</div>'
 
 
-def _skills_html(resume: TailoredResumeContent) -> str:
-    groups = (
-        ("Languages", resume.skills.languages),
-        ("Backend", resume.skills.backend),
-        ("Frontend", resume.skills.frontend),
-        ("Cloud", resume.skills.cloud),
-        ("DevOps", resume.skills.devops),
-        ("Databases", resume.skills.databases),
-        ("AI", resume.skills.ai),
-        ("Tools", resume.skills.tools),
+def _label_bucket(label: str) -> str:
+    key = label.lower().strip()
+    for name, bucket in _LABEL_BUCKETS:
+        if key == name or key.startswith(name):
+            return bucket
+    return ""
+
+
+def _skill_pools(resume: TailoredResumeContent, labels: list[str]) -> dict[str, list[str]]:
+    pools = {
+        field: [value.strip() for value in getattr(resume.skills, field) if value and value.strip()]
+        for field in _SKILL_FIELDS
+    }
+    wants_testing = any(_label_bucket(label) == "testing" for label in labels)
+    if not wants_testing:
+        return pools
+    moved: list[str] = []
+    for field, values in pools.items():
+        kept: list[str] = []
+        for value in values:
+            if _TEST_TOOL_RE.search(value):
+                moved.append(value)
+            else:
+                kept.append(value)
+        pools[field] = kept
+    pools["testing"] = moved
+    return pools
+
+
+def _skills_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
+    labels = list(style.skill_labels)
+    if not labels:
+        labels = ["Languages", "Backend", "Frontend", "Cloud", "DevOps", "Databases", "AI", "Tools"]
+    pools = _skill_pools(resume, labels)
+    label_buckets = [_label_bucket(label) for label in labels]
+    default_labels = {
+        "languages": "Languages",
+        "backend": "Backend",
+        "frontend": "Frontend",
+        "cloud": "Cloud",
+        "devops": "DevOps",
+        "databases": "Databases",
+        "ai": "AI",
+        "tools": "Tools",
+        "testing": "Testing",
+    }
+    # A template that already names every bucket keeps those names.
+    # Cloud and tools fold into DevOps and Engineering when the file uses those labels.
+    if style.skill_labels:
+        covered = {bucket for bucket in label_buckets if bucket}
+        for field, fallback in default_labels.items():
+            if field in covered or field in {"testing"}:
+                continue
+            if field == "cloud" and "devops" in covered:
+                continue
+            if field in {"cloud", "tools"} and "engineering" in covered:
+                continue
+            labels.append(fallback)
+            label_buckets.append(field)
+
+    used: set[str] = set()
+    rows: list[tuple[str, list[str]]] = []
+    for label, bucket in zip(labels, label_buckets):
+        values: list[str] = []
+        if bucket and bucket not in used:
+            values.extend(pools.get(bucket, []))
+            used.add(bucket)
+        if bucket == "devops" and "cloud" not in label_buckets and "cloud" not in used:
+            values.extend(pools.get("cloud", []))
+            used.add("cloud")
+        if bucket == "engineering":
+            for extra in ("tools", "cloud"):
+                if extra not in label_buckets and extra not in used:
+                    values.extend(pools.get(extra, []))
+                    used.add(extra)
+        cleaned = [value for value in values if value]
+        if cleaned:
+            rows.append((label, cleaned))
+    return "".join(
+        f'<p class="skill"><strong>{_esc(label)}:</strong> {_esc(", ".join(values))}</p>' for label, values in rows
     )
-    rows = []
-    for label, values in groups:
-        cleaned = [value.strip() for value in values if value and value.strip()]
-        if not cleaned:
-            continue
-        rows.append(f'<p class="skill"><strong>{_esc(label)}:</strong> {_esc(", ".join(cleaned))}</p>')
-    return "".join(rows)
 
 
 def _jobs_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
@@ -804,7 +1066,7 @@ def _column_html(style: TemplateStyle, resume: TailoredResumeContent, sidebar: b
             summary = _with_bold_terms(resume.summary, _skill_terms(resume))
             pieces.append(_section(style, kind, "Summary", f'<p class="summary">{summary}</p>', sidebar))
         elif kind == "skills":
-            pieces.append(_section(style, kind, "Skills", _skills_html(resume), sidebar))
+            pieces.append(_section(style, kind, "Skills", _skills_html(style, resume), sidebar))
         elif kind == "experience":
             pieces.append(_section(style, kind, "Professional Experience", _jobs_html(style, resume), sidebar))
         elif kind == "education":
@@ -816,6 +1078,32 @@ def _column_html(style: TemplateStyle, resume: TailoredResumeContent, sidebar: b
             items = "".join(f'<p class="plain">{_esc(line)}</p>' for line in resume.languages)
             pieces.append(_section(style, kind, "Languages", items, sidebar))
     return "".join(pieces)
+
+
+def _embedded_font_css() -> str:
+    """Source Sans 3, the metric stand-in for the Source Sans Pro files FlowCV embeds."""
+    global _FONT_CSS
+    if _FONT_CSS is not None:
+        return _FONT_CSS
+    folder = Path(__file__).resolve().parent.parent / "fonts"
+    faces: list[str] = []
+    for weight, slant, filename in (
+        ("400", "normal", "source-sans-3-400.woff2"),
+        ("700", "normal", "source-sans-3-700.woff2"),
+        ("400", "italic", "source-sans-3-400i.woff2"),
+        ("700", "italic", "source-sans-3-700i.woff2"),
+    ):
+        path = folder / filename
+        if not path.is_file():
+            continue
+        payload = base64.b64encode(path.read_bytes()).decode("ascii")
+        faces.append(
+            "@font-face { font-family: 'Source Sans 3'; "
+            f"src: url(data:font/woff2;base64,{payload}) format('woff2'); "
+            f"font-weight: {weight}; font-style: {slant}; font-display: swap; }}"
+        )
+    _FONT_CSS = "\n".join(faces)
+    return _FONT_CSS
 
 
 def render_template_style_html(style: TemplateStyle, resume: TailoredResumeContent) -> str:
@@ -840,7 +1128,8 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
     elif style.sidebar_color:
         page_margin = f"28pt {right_margin} 28pt 0"
     else:
-        page_margin = f"32pt {right_margin} 28pt {left_margin}"
+        page_top = "28pt" if style.header_bar_color else "32pt"
+        page_margin = f"{page_top} {right_margin} 28pt {left_margin}"
     sidebar_html = ""
     if style.sidebar_color:
         sidebar_html = f'<aside>{_column_html(style, resume, sidebar=True)}</aside>'
@@ -858,33 +1147,71 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
         )
     bar_rule = ""
     if style.header_bar_color:
-        bleed = left_margin if not style.sidebar_color else "0"
-        bar_rule = (
-            f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
-            f"margin: 0 -{left_margin} 14pt -{left_margin}; padding: 22pt {left_margin} 16pt; }} "
-            f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }}"
-        )
-        if bleed == "0":
+        bleed_left = left_margin if not style.sidebar_color else "0"
+        bleed_right = right_margin if not style.sidebar_color else "0"
+        measured = style.header_bar_height > 0 and style.name_top > 0
+        if measured:
+            right_rule = ""
+            if style.contact_right_x > 0:
+                # Place the city on the same page x the sample uses. The icon sits
+                # just to the left of that x, which is where the sample draws it.
+                right_left = style.contact_right_x - style.margin_left
+                right_rule = (
+                    f"header.bar .c-right {{ position: absolute; left: {right_left:.1f}pt; "
+                    f"top: 0; margin-left: 0; }}"
+                )
+            headline_rule = ""
+            if style.headline_top > 0:
+                headline_rule = (
+                    f"header.bar .headline {{ position: absolute; top: {style.headline_top:.1f}pt; "
+                    f"left: {left_margin}; right: {right_margin}; margin: 0; line-height: 1; }}"
+                )
+            contact_rule = ""
+            if style.contact_top > 0:
+                contact_rule = (
+                    f"header.bar .contact {{ position: absolute; top: {style.contact_top:.1f}pt; "
+                    f"left: {left_margin}; right: 20pt; margin: 0; display: block; }}"
+                )
             bar_rule = (
                 f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
-                f"margin: 0 0 14pt; padding: 22pt {left_margin} 16pt; }} "
+                f"position: relative; height: {style.header_bar_height:.1f}pt; overflow: hidden; "
+                f"margin: 0 -{bleed_right} {style.after_header:.1f}pt -{bleed_left}; padding: 0; }} "
+                f"header.bar h1 {{ position: absolute; top: {style.name_top:.1f}pt; left: {left_margin}; "
+                f"right: {right_margin}; margin: 0; line-height: 1; }} "
+                f"{headline_rule} {contact_rule} "
+                f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }} "
+                f"{right_rule}"
+            )
+        else:
+            horizontal = f"-{bleed_right}" if bleed_left != "0" else "0"
+            left_edge = f"-{bleed_left}" if bleed_left != "0" else "0"
+            bar_rule = (
+                f"header.bar {{ background: {style.header_bar_color}; color: {style.name_color}; "
+                f"margin: 0 {horizontal} {style.after_header:.1f}pt {left_edge}; padding: 22pt {left_margin} 16pt; }} "
                 f"header.bar h1, header.bar .headline, header.bar .contact {{ color: {style.name_color}; }}"
             )
     first_margin = "0" if style.header_bar_color else "28pt"
+    if style.body_leading and style.body_size:
+        line_height = f"{style.body_leading / style.body_size:.3f}"
+    else:
+        line_height = "1.38"
+    contact_pt = style.contact_size if style.contact_size else max(style.body_size - 0.5, 9)
+    font_css = _embedded_font_css() if "Source Sans 3" in style.font_family else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <title>{_esc(resume.contact.name)}</title>
 <style>
+  {font_css}
   @page {{ size: A4; margin: {page_margin}; }}
   @page :first {{ margin-top: {first_margin}; }}
   * {{ box-sizing: border-box; }}
-  body {{ margin: 0; padding: 0; font-family: {style.font_family}; color: {style.body_color}; font-size: {style.body_size}pt; line-height: 1.38; }}
+  body {{ margin: 0; padding: 0; font-family: {style.font_family}; color: {style.body_color}; font-size: {style.body_size}pt; line-height: {line_height}; }}
   h1 {{ margin: 0; font-size: {style.name_size}pt; font-weight: 700; line-height: 1.05; text-align: {style.name_align}; }}
   .headline {{ margin: 2pt 0 0; font-size: {style.headline_size}pt; color: {style.headline_color}; font-style: {"italic" if style.headline_italic else "normal"}; font-weight: 400; text-align: {style.name_align}; }}
   header.plain {{ margin: 0 0 8pt; text-align: {style.name_align}; }}
-  .contact {{ margin-top: 8pt; font-size: {max(style.body_size - 0.5, 9):.1f}pt; font-weight: 400; }}
+  .contact {{ margin-top: 8pt; font-size: {contact_pt:.1f}pt; font-weight: 400; }}
   .contact.row {{ display: flex; flex-wrap: wrap; gap: 8pt 16pt; align-items: center; }}
   .contact.center {{ justify-content: center; }}
   .contact.spread {{ flex-wrap: nowrap; justify-content: space-between; gap: 12pt; }}
@@ -894,26 +1221,27 @@ def render_template_style_html(style: TemplateStyle, resume: TailoredResumeConte
   .c-right {{ margin-left: auto; white-space: nowrap; }}
   .c-item {{ display: inline-flex; align-items: center; gap: 5pt; }}
   .c-icon {{ width: 11pt; height: 11pt; flex: 0 0 auto; }}
-  h2.sec {{ margin: 12pt 0 5pt; font-size: {style.heading_size}pt; font-weight: 700; color: {style.heading_color}; letter-spacing: 0.02em; display: flex; align-items: center; gap: 6pt; }}
+  h2.sec {{ margin: {style.section_gap:.1f}pt 0 {style.heading_gap:.1f}pt; font-size: {style.heading_size}pt; font-weight: 700; line-height: 1; color: {style.heading_color}; letter-spacing: 0; display: flex; align-items: center; gap: 14pt; }}
+  header.bar + section h2.sec, header.plain + section h2.sec {{ margin-top: 0; }}
   h2.under {{ border-bottom: 1px solid {style.heading_color}; padding-bottom: 2pt; }}
-  .sec-icon {{ width: 12pt; height: 12pt; }}
+  .sec-icon {{ width: 15pt; height: 15pt; flex: 0 0 auto; }}
   .summary {{ margin: 0; }}
-  .skill {{ margin: 0 0 2pt; }}
+  .skill {{ margin: 0; }}
   .job {{ margin: 0 0 8pt; }}
   table.job-header {{ width: 100%; border-collapse: collapse; }}
   table.job-header td {{ padding: 0; vertical-align: baseline; font-size: {style.job_header_size}pt; }}
   .job-title {{ font-weight: 700; }}
   .job-title .company {{ font-weight: 400; }}
-  .job-dates {{ text-align: right; white-space: nowrap; font-weight: 400; padding-left: 10pt; }}
+  .job-dates {{ text-align: right; white-space: nowrap; font-weight: 400; padding-left: 10pt; width: 1%; }}
   .company {{ margin-top: 1pt; }}
-  .duty {{ margin: 0 0 2pt; padding-left: 11pt; position: relative; }}
-  .mark {{ position: absolute; left: 0; }}
+  .duty {{ margin: 0; padding-left: 11pt; break-inside: avoid; page-break-inside: avoid; }}
+  .mark {{ display: inline-block; width: 11pt; margin-left: -11pt; }}
   .edu {{ margin: 0 0 4pt; }}
   .edu-strong {{ font-weight: 700; }}
   .edu-dates {{ font-weight: 400; }}
   .plain {{ margin: 0; }}
   h2.sec, table.job-header, .company {{ break-after: avoid; page-break-after: avoid; }}
-  .duty, .skill, .edu {{ break-inside: avoid; page-break-inside: avoid; }}
+  .skill, .edu {{ break-inside: avoid; page-break-inside: avoid; }}
   {bar_rule}
   {side_rule}
 </style>

@@ -158,3 +158,75 @@ def test_header_follows_sample_name_contact_and_bold_keywords():
     assert "<strong>FastAPI</strong>" in html
     assert "font-weight:400" in html
     assert "contact extra" in html
+
+
+def test_measured_header_keeps_the_sample_slots_and_skill_labels():
+    style = TemplateStyle(
+        header_bar_color="#000000",
+        header_bar_height=137.2,
+        name_top=24.7,
+        headline_top=65.0,
+        contact_top=95.4,
+        contact_size=12,
+        margin_left=40,
+        contact_fields=["email", "location"],
+        contact_right_x=331,
+        contact_layout="row",
+        font_family="'Source Sans 3', Calibri, sans-serif",
+        skill_labels=[
+            "Languages",
+            "Backend",
+            "Frontend",
+            "Databases",
+            "AI Development",
+            "Testing",
+            "DevOps",
+            "Engineering",
+        ],
+        company_bold=False,
+    )
+    resume = TailoredResumeContent(
+        contact=ContactInfo(
+            name="Sean Johnston",
+            email="sean@example.com",
+            phone="+17723617147",
+            location="Tavares, Florida, United States",
+            linkedin="https://www.linkedin.com/in/sean",
+        ),
+        summary="Builds production Python services.",
+        skills=SkillCategories(
+            languages=["Python"],
+            backend=["FastAPI"],
+            frontend=["React"],
+            cloud=["Azure"],
+            devops=["Docker"],
+            databases=["PostgreSQL"],
+            ai=["PyTorch"],
+            tools=["Git", "Pytest"],
+        ),
+        experience=[
+            ExperienceEntry(
+                title="Senior Software Engineer",
+                company="NextLink Labs",
+                dates="11/2022 – 07/2026",
+                bullets=["Shipped FastAPI services."],
+            )
+        ],
+        education=[],
+    )
+    html = render_template_style_html(style, resume)
+    assert "height: 137.2pt" in html
+    assert "left: 291.0pt" in html
+    assert "sean@example.com" in html
+    assert "Tavares, Florida, United States" in html
+    assert "+17723617147" not in html
+    assert "linkedin.com" not in html
+    assert "<strong>AI Development:</strong>" in html
+    assert "<strong>Testing:</strong> Pytest" in html
+    assert "<strong>DevOps:</strong> Docker, Azure" in html
+    assert "<strong>Engineering:</strong> Git" in html
+    assert "<strong>Cloud:</strong>" not in html
+    assert "<strong>Tools:</strong>" not in html
+    assert "<strong>AI:</strong>" not in html
+    assert "font-weight:400" in html
+    assert "Source Sans 3" in html
